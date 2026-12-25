@@ -1,0 +1,599 @@
+{% extends "admin/change_form.html" %}
+
+{% block content %}
+  {{ block.super }}
+
+  <div class="module" style="margin-top: 2rem;">
+    <h2>Process via Jayapay</h2>
+    {% if not jayapay_enabled %}
+      <p style="color:#b00;">Jayapay tidak aktif. Set <code>JAYAPAY_ENABLED=true</code> dan isi konfigurasi merchant.</p>
+    {% endif %}
+
+    <form method="post" action="{{ process_jayapay_url }}" novalidate>
+      {% csrf_token %}
+      <fieldset class="module aligned">
+        <div class="form-row">
+          <div>
+            <label for="id_bankCode">Bank</label>
+            <select id="id_bankCode" name="bankCode" required>
+              <option value="">-- pilih bank --</option>
+              {% for b in jayapay_banks %}
+                <option value="{{ b.bankCode }}" {% if jayapay_initial.bankCode == b.bankCode %}selected{% endif %}>
+                  {{ b.bankCode }} - {{ b.bankAbbreviation }} - {{ b.theNameOfTheBank }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_accountNumber">Account Number</label>
+            <input type="text" id="id_accountNumber" name="accountNumber" value="{{ jayapay_initial.accountNumber }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_accountName">Account Name</label>
+            <input type="text" id="id_accountName" name="accountName" value="{{ jayapay_initial.accountName }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_amount">Amount</label>
+            <input type="number" step="1" id="id_amount" name="amount" value="{{ jayapay_initial.amount }}" required />
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="submit-row">
+        <button type="submit" class="default">Submit to Jayapay</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="module" style="margin-top: 2rem;">
+    <h2>Process via Jayapay PH</h2>
+    {% if not jayapay_ph_enabled %}
+      <p style="color:#b00;">Jayapay PH tidak aktif. Aktifkan di WithdrawalSettings (jayapay_ph_payout_enabled) dan isi konfigurasi mchNo/privateKey/app_domain.</p>
+    {% endif %}
+
+    <form method="post" action="{{ process_jayapay_ph_url }}" novalidate>
+      {% csrf_token %}
+      <fieldset class="module aligned">
+        <div class="form-row">
+          <div>
+            <label for="id_ph_bankCode">Bank/Walet</label>
+            <select id="id_ph_bankCode" name="bankCode" required>
+              <option value="">-- pilih bankCode --</option>
+              {% for b in jayapay_ph_banks %}
+                <option value="{{ b.bankCode }}" {% if jayapay_ph_initial.bankCode == b.bankCode %}selected{% endif %}>
+                  {{ b.bankCode }} - {{ b.bankName }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_ph_bankCard">Bank Card / Wallet Number</label>
+            <input type="text" id="id_ph_bankCard" name="bankCard" value="{{ jayapay_ph_initial.bankCard }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_ph_accountName">Account Name</label>
+            <input type="text" id="id_ph_accountName" name="accountName" value="{{ jayapay_ph_initial.accountName }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_ph_amount">Amount</label>
+            <input type="number" step="0.01" id="id_ph_amount" name="amount" value="{{ jayapay_ph_initial.amount }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_ph_feeType">Fee Type</label>
+            <select id="id_ph_feeType" name="feeType" required>
+              <option value="0" {% if jayapay_ph_initial.feeType == "0" %}selected{% endif %}>0 - Deduction within the order</option>
+              <option value="1" {% if jayapay_ph_initial.feeType == "1" %}selected{% endif %}>1 - Handling fee calculated separately</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_ph_description">Description</label>
+            <input type="text" id="id_ph_description" name="description" value="{{ jayapay_ph_initial.description }}" />
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="submit-row">
+        <button type="submit" class="default">Submit to Jayapay PH</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="module" style="margin-top: 2rem;">
+    <h2>Process via USD Payout</h2>
+    {% if not usd_payout_enabled %}
+      <p style="color:#b00;">USD payout tidak aktif. Set <code>USD_PAYOUT_ENABLED=true</code> dan isi konfigurasi merchant.</p>
+    {% endif %}
+
+    <form method="post" action="{{ process_usd_payout_url }}" novalidate>
+      {% csrf_token %}
+      <fieldset class="module aligned">
+        <div class="form-row">
+          <div>
+            <label for="id_usd_bankCode">Bank Code</label>
+            <select id="id_usd_bankCode" name="bankCode" required>
+              <option value="">-- pilih bankCode --</option>
+              {% for b in usd_payout_bank_codes %}
+                <option value="{{ b.code }}" {% if usd_payout_initial.bankCode == b.code %}selected{% endif %}>
+                  {{ b.code }} - {{ b.name }}
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_usd_accNo">Account Number</label>
+            <input type="text" id="id_usd_accNo" name="accNo" value="{{ usd_payout_initial.accNo }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_usd_accName">Account Name</label>
+            <input type="text" id="id_usd_accName" name="accName" value="{{ usd_payout_initial.accName }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_usd_email">Email</label>
+            <input type="text" id="id_usd_email" name="email" value="{{ usd_payout_initial.email }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_usd_phone">Phone</label>
+            <input type="text" id="id_usd_phone" name="phone" value="{{ usd_payout_initial.phone }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_usd_orderAmount">Amount</label>
+            <input type="number" step="0.01" id="id_usd_orderAmount" name="orderAmount" value="{{ usd_payout_initial.orderAmount }}" required />
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="submit-row">
+        <button type="submit" class="default">Submit to USD Payout</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="module" style="margin-top: 2rem;">
+    <h2>Process via PPay Pros</h2>
+    {% if not ppaypros_enabled %}
+      <p style="color:#b00;">PPay Pros payout tidak aktif. Aktifkan di WithdrawalSettings dan isi konfigurasi mchNo/appId/private key.</p>
+    {% endif %}
+
+    <form method="post" action="{{ process_ppaypros_url }}" novalidate>
+      {% csrf_token %}
+      <fieldset class="module aligned">
+        <div class="form-row">
+          <div>
+            <label for="id_pp_entryType">Entry Type</label>
+            <input type="text" id="id_pp_entryType" name="entryType" value="{{ ppaypros_initial.entryType }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_pp_accountCode">Account Code</label>
+            <select id="id_pp_accountCode" name="accountCode" required>
+              <option value="">-- pilih account code --</option>
+              {% if ppaypros_wallet_codes %}
+                <optgroup label="Wallet">
+                  {% for b in ppaypros_wallet_codes %}
+                    <option value="{{ b.code }}" {% if ppaypros_initial.accountCode == b.code %}selected{% endif %}>
+                      {{ b.code }} - {{ b.name }}
+                    </option>
+                  {% endfor %}
+                </optgroup>
+              {% endif %}
+              {% if ppaypros_bank_codes %}
+                <optgroup label="Bank">
+                  {% for b in ppaypros_bank_codes %}
+                    <option value="{{ b.code }}" {% if ppaypros_initial.accountCode == b.code %}selected{% endif %}>
+                      {{ b.code }} - {{ b.name }}
+                    </option>
+                  {% endfor %}
+                </optgroup>
+              {% endif %}
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_pp_accountNo">Account Number</label>
+            <input type="text" id="id_pp_accountNo" name="accountNo" value="{{ ppaypros_initial.accountNo }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_pp_accountName">Account Name</label>
+            <input type="text" id="id_pp_accountName" name="accountName" value="{{ ppaypros_initial.accountName }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_pp_accountEmail">Email</label>
+            <input type="text" id="id_pp_accountEmail" name="accountEmail" value="{{ ppaypros_initial.accountEmail }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_pp_accountPhone">Phone</label>
+            <input type="text" id="id_pp_accountPhone" name="accountPhone" value="{{ ppaypros_initial.accountPhone }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_pp_amount">Amount</label>
+            <input type="number" step="0.01" id="id_pp_amount" name="amount" value="{{ ppaypros_initial.amount }}" required />
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="submit-row">
+        <button type="submit" class="default">Submit to PPay Pros</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="module" style="margin-top: 2rem;">
+    <h2>Process via ATPAY</h2>
+    {% if not atpay_enabled %}
+      <p style="color:#b00;">ATPAY payout tidak aktif. Aktifkan di WithdrawalSettings dan isi konfigurasi merchant/sign.</p>
+    {% endif %}
+
+    <form method="post" action="{{ process_atpay_url }}" novalidate>
+      {% csrf_token %}
+      <fieldset class="module aligned">
+        <div class="form-row">
+          <div>
+            <label for="id_at_bankCode">Bank Code</label>
+            <select id="id_at_bankCode" name="bankCode" {% if atpay_bank_codes %}required{% endif %}>
+              <option value="">-- pilih bankCode --</option>
+              {% for b in atpay_bank_codes %}
+                <option value="{{ b.bank_code }}" {% if atpay_initial.bankCode == b.bank_code %}selected{% endif %}>
+                  {{ b.bank_code }} - {{ b.bank_name }}
+                </option>
+              {% endfor %}
+            </select>
+            {% if atpay_bank_codes_error %}
+              <p style="color:#b00; margin-top: 6px;">Gagal mengambil daftar bank ATPAY: {{ atpay_bank_codes_error }}</p>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_at_tradeNumber">Account Number</label>
+            <input type="text" id="id_at_tradeNumber" name="tradeNumber" value="{{ atpay_initial.tradeNumber }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_at_tradeAccount">Account Name</label>
+            <input type="text" id="id_at_tradeAccount" name="tradeAccount" value="{{ atpay_initial.tradeAccount }}" required />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_at_mobile">Phone</label>
+            <input type="text" id="id_at_mobile" name="mobile" value="{{ atpay_initial.mobile }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_at_email">Email</label>
+            <input type="text" id="id_at_email" name="email" value="{{ atpay_initial.email }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_at_identity">Identity</label>
+            <input type="text" id="id_at_identity" name="identity" value="{{ atpay_initial.identity }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_at_attach">Attach</label>
+            <input type="text" id="id_at_attach" name="attach" value="{{ atpay_initial.attach }}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label for="id_at_amount">Amount</label>
+            <input type="number" step="0.01" id="id_at_amount" name="amount" value="{{ atpay_initial.amount }}" required />
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="submit-row">
+        <button type="submit" class="default">Submit to ATPAY</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- BankPay Payout Section -->
+  <div class="module" style="margin-top: 30px; border: 1px solid #ccc; border-radius: 5px; padding: 20px;">
+    <h2>Process via BankPay</h2>
+    {% if bankpay_payout_enabled %}
+      <form method="post" action="{{ process_bankpay_url }}">
+        {% csrf_token %}
+        <fieldset class="module aligned">
+          <div class="form-row">
+            <div>
+              <label for="id_bp_bankcode">Bank</label>
+              {% if bankpay_bank_codes %}
+                <select id="id_bp_bankcode" name="bankno" onchange="document.getElementById('id_bp_bankname').value=this.options[this.selectedIndex].text.split(' (')[0]">
+                  {% for bank in bankpay_bank_codes %}
+                    <option value="{{ bank.bankCode }}" {% if bank.bankCode == bankpay_payout_initial.bankno %}selected{% endif %}>{{ bank.bankName }} ({{ bank.bankCode }})</option>
+                  {% endfor %}
+                </select>
+              {% else %}
+                <input type="text" id="id_bp_bankcode" name="bankno" value="{{ bankpay_payout_initial.bankno }}" />
+                {% if bankpay_bank_codes_error %}<p style="color: #999; font-size: 12px;">{{ bankpay_bank_codes_error }}</p>{% endif %}
+              {% endif %}
+            </div>
+          </div>
+          <input type="hidden" id="id_bp_bankname" name="bankname" value="{{ bankpay_payout_initial.bankname }}" />
+
+          <div class="form-row">
+            <div>
+              <label for="id_bp_cardnumber">Account Number</label>
+              <input type="text" id="id_bp_cardnumber" name="cardnumber" value="{{ bankpay_payout_initial.cardnumber }}" required />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_bp_accountname">Account Name</label>
+              <input type="text" id="id_bp_accountname" name="accountname" value="{{ bankpay_payout_initial.accountname }}" required />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_bp_amount">Amount</label>
+              <input type="number" step="0.01" id="id_bp_amount" name="amount" value="{{ bankpay_payout_initial.amount }}" required />
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="submit-row">
+          <button type="submit" class="default">Submit to BankPay</button>
+        </div>
+      </form>
+    {% else %}
+      <p style="color: #999;">BankPay payout tidak aktif. Aktifkan di WithdrawalSettings dan isi konfigurasi member_id/key.</p>
+    {% endif %}
+  </div>
+
+  <!-- Reepay Payout Section -->
+  <div class="module" style="margin-top: 30px; border: 1px solid #ccc; border-radius: 5px; padding: 20px;">
+    <h2>Process via Reepay</h2>
+    {% if reepay_payout_enabled %}
+      <form method="post" action="{{ process_reepay_url }}">
+        {% csrf_token %}
+        <fieldset class="module aligned">
+          <div class="form-row">
+            <div>
+              <label for="id_rp_bank_code">Bank Code</label>
+              {% if reepay_bank_codes %}
+                <select id="id_rp_bank_code" name="bank_code" required>
+                  {% for b in reepay_bank_codes %}
+                    <option value="{{ b.bank_code }}" {% if reepay_payout_initial.bank_code == b.bank_code %}selected{% endif %}>
+                      {{ b.bank_code }} - {{ b.bank_name }}
+                    </option>
+                  {% endfor %}
+                </select>
+              {% else %}
+                <input type="text" id="id_rp_bank_code" name="bank_code" value="{{ reepay_payout_initial.bank_code }}" />
+              {% endif %}
+              {% if reepay_bank_codes_error %}<p style="color:#b00; margin-top: 6px;">Gagal mengambil daftar bank Reepay: {{ reepay_bank_codes_error }}</p>{% endif %}
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_rp_destination_account">Account Number</label>
+              <input type="text" id="id_rp_destination_account" name="destination_account" value="{{ reepay_payout_initial.destination_account }}" required />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_rp_account_holder_name">Account Holder Name</label>
+              <input type="text" id="id_rp_account_holder_name" name="account_holder_name" value="{{ reepay_payout_initial.account_holder_name }}" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_rp_amount">Amount</label>
+              <input type="number" step="1" id="id_rp_amount" name="amount" value="{{ reepay_payout_initial.amount }}" required />
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="submit-row">
+          <button type="submit" class="default">Submit to Reepay</button>
+        </div>
+      </form>
+    {% else %}
+      <p style="color: #999;">Reepay payout tidak aktif. Aktifkan di WithdrawalSettings dan isi konfigurasi api_key/secret_key.</p>
+    {% endif %}
+  </div>
+
+  <!-- Yuipay Payout Section -->
+  <div class="module" style="margin-top: 30px; border: 1px solid #ccc; border-radius: 5px; padding: 20px;">
+    <h2>Process via Yuipay</h2>
+    {% if yuipay_payout_enabled %}
+      <form method="post" action="{{ process_yuipay_url }}">
+        {% csrf_token %}
+        <fieldset class="module aligned">
+          <div class="form-row">
+            <div>
+              <label for="id_yp_bank_code">Bank Code</label>
+              <select id="id_yp_bank_code" name="bank_code" required>
+                {% for b in yuipay_bank_codes %}
+                  <option value="{{ b.code }}" {% if yuipay_payout_initial.bank_code == b.code %}selected{% endif %}>
+                    {{ b.code }} - {{ b.name }}
+                  </option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_yp_destination_account">Account Number</label>
+              <input type="text" id="id_yp_destination_account" name="destination_account" value="{{ yuipay_payout_initial.destination_account }}" required />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_yp_account_holder_name">Account Holder Name</label>
+              <input type="text" id="id_yp_account_holder_name" name="account_holder_name" value="{{ yuipay_payout_initial.account_holder_name }}" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_yp_amount">Amount</label>
+              <input type="number" step="1" id="id_yp_amount" name="amount" value="{{ yuipay_payout_initial.amount }}" required />
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="submit-row">
+          <button type="submit" class="default">Submit to Yuipay</button>
+        </div>
+      </form>
+    {% else %}
+      <p style="color: #999;">Yuipay payout tidak aktif. Aktifkan di WithdrawalSettings dan isi konfigurasi api_key/merchant_code/secret_key.</p>
+    {% endif %}
+  </div>
+
+  <!-- FF Pay / LPAY / MGM Payout Section -->
+  <div class="module" style="margin-top: 30px; border: 1px solid #ccc; border-radius: 5px; padding: 20px;">
+    <h2>Process via FF Pay / LPAY / MGM</h2>
+    {% if ffpay_payout_enabled %}
+      <form method="post" action="{{ process_ffpay_url }}">
+        {% csrf_token %}
+        <fieldset class="module aligned">
+          <div class="form-row">
+            <div>
+              <label for="id_fp_wallet">Wallet</label>
+              <select id="id_fp_wallet" name="wallet">
+                {% for w in ffpay_wallets %}
+                  <option value="{{ w.value }}" {% if ffpay_payout_initial.wallet == w.value %}selected{% endif %} {% if not w.enabled %}disabled{% endif %}>
+                    {{ w.label }}{% if not w.enabled %} (tidak aktif){% endif %}
+                  </option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_fp_bank">Bank</label>
+              <select id="id_fp_bank" name="bank_code">
+                {% for b in ffpay_bank_options %}
+                  <option value="{{ b.code }}" data-ffpay="{{ b.ffpay|default:'-' }}" data-lpay="{{ b.lpay|default:'-' }}" data-mgm="{{ b.mgm|default:'-' }}" {% if b.code == ffpay_payout_initial.bank_code %}selected{% endif %}>
+                    {{ b.name }} ({{ b.code }})
+                  </option>
+                {% endfor %}
+              </select>
+              <p id="id_fp_bank_hint" style="margin: 4px 0 0; color: #666;"></p>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_fp_destination_account">Account Number</label>
+              <input type="text" id="id_fp_destination_account" name="destination_account" value="{{ ffpay_payout_initial.destination_account }}" required />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_fp_account_holder_name">Account Holder Name</label>
+              <input type="text" id="id_fp_account_holder_name" name="account_holder_name" value="{{ ffpay_payout_initial.account_holder_name }}" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label for="id_fp_amount">Amount</label>
+              <input type="number" step="1" id="id_fp_amount" name="amount" value="{{ ffpay_payout_initial.amount }}" required />
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="submit-row">
+          <button type="submit" class="default">Submit to FF Pay</button>
+        </div>
+      </form>
+      <script>
+        (function () {
+          var bank = document.getElementById('id_fp_bank');
+          var wallet = document.getElementById('id_fp_wallet');
+          var hint = document.getElementById('id_fp_bank_hint');
+          if (!bank || !wallet || !hint) return;
+          function refresh() {
+            var opt = bank.options[bank.selectedIndex];
+            var code = (opt && opt.dataset[wallet.value]) || '-';
+            hint.textContent = 'Kode payout ke provider: ' + code + (code === '-' ? ' (bank ini tidak didukung wallet tersebut)' : '');
+          }
+          bank.addEventListener('change', refresh);
+          wallet.addEventListener('change', refresh);
+          refresh();
+        })();
+      </script>
+    {% else %}
+      <p style="color: #999;">FF Pay / LPAY / MGM payout tidak aktif. Aktifkan di WithdrawalSettings dan isi konfigurasi api_key/secret_key.</p>
+    {% endif %}
+  </div>
+{% endblock %}
