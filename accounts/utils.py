@@ -229,19 +229,16 @@ def calculate_user_rank_progress_breakdown(user):
     try:
         settings_obj = GeneralSetting.objects.order_by('-updated_at').first()
         active_def = get_active_member_definition(settings_obj)
-        current_level_users = [user]
+        current_level_ids = [user.pk]
         for _lvl in range(1, levels_upto + 1):
-            next_level = []
-            for u in current_level_users:
-                ds = list(u.referrals.all())
-                next_level.extend(ds)
-                total_downlines += len(ds)
-                if ds:
-                    active_ids = resolve_active_member_ids([d.id for d in ds], definition=active_def)
-                    active_downlines += len(active_ids)
-            current_level_users = next_level
-            if not current_level_users:
+            next_ids = list(
+                User.objects.filter(referral_by_id__in=current_level_ids).values_list('id', flat=True)
+            )
+            if not next_ids:
                 break
+            total_downlines += len(next_ids)
+            active_downlines += len(resolve_active_member_ids(next_ids, definition=active_def))
+            current_level_ids = next_ids
     except Exception:
         total_downlines = 0
         active_downlines = 0

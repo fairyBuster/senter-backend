@@ -15,7 +15,7 @@ from rest_framework.views import APIView
 from django.http import HttpResponse
 
 from .integrations.jayapay import build_params, sign_params_legacy, send_cash_request
-from .models import JayapayWithdrawal, JayapayPhPayoutWithdrawal, UsdPayoutWithdrawal, PPayProsWithdrawal, AtpayWithdrawal, BankPayWithdrawal, ReepayWithdrawal, YuipayWithdrawal, FfpayWithdrawal
+from .models import JayapayWithdrawal, JayapayPhPayoutWithdrawal, UsdPayoutWithdrawal, PPayProsWithdrawal, AtpayWithdrawal, BankPayWithdrawal, ReepayWithdrawal, YuipayWithdrawal, ErbaopayWithdrawal, FfpayWithdrawal
 from products.models import Transaction
 from products.serializers import TransactionSerializer
 from django.db.models import Count, Max, Q
@@ -56,6 +56,12 @@ from deposits.integrations.reepay import (
 # Yuipay memakai skema HMAC-SHA256 yang sama dengan Reepay + header X-Merchant-Code
 from deposits.integrations.yuipay import post_json as yuipay_post_json
 from .integrations.yuipay import yuipay_bank_code
+from deposits.integrations.erbaopay import (
+    PAYOUT_PATH as ERBAOPAY_PAYOUT_PATH,
+    post_json as erbaopay_post_json,
+    verify_callback_signature as erbaopay_verify_callback_signature,
+)
+from .integrations.erbaopay import erbaopay_bank_code
 from deposits.utils import verify_jayapay_signature
 from .integrations.jayapay_ph_banks import JAYAPAY_PH_PAYOUT_BANKS
 from .integrations.ffpay import ffpay_payout_bank_code
@@ -161,6 +167,21 @@ class WithdrawalListCreateView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         return Withdrawal.objects.filter(user=self.request.user).order_by('-created_at')
+
+    def list(self, request, *args, **kwargs):
+        """List withdrawal user (di-cache per user; rilis otomatis saat data berubah)"""
+        fp = list(
+            Withdrawal.objects.filter(user=request.user)
+            .values('status').annotate(c=Count('id'), mi=Max('id'), mu=Max('updated_at')).order_by('status')
+        )
+        raw = '|'.join((str(request.user.pk), str(request.query_params.get('page') or ''), str(fp)))
+        cache_key = f'withdrawal_list:{request.user.pk}:{hashlib.md5(raw.encode()).hexdigest()}'
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
+        response = super().list(request, *args, **kwargs)
+        cache.set(cache_key, response.data, WITHDRAWAL_SETTINGS_CACHE_TTL)
+        return response
 
     @extend_schema(summary='List user withdrawals')
     def get(self, request, *args, **kwargs):
@@ -1257,6 +1278,35 @@ class PPayProsPayoutQueryView(APIView):
         return Response({"local_status": wd.status, "gateway": response_payload, "provider_data": data}, status=status.HTTP_200_OK)
 
 
+WITHDRAWAL_TRANSACTIONS_CACHE_TTL = 120  # detik; key fingerprint bikin cache "rilis" sendiri saat data berubah
+# Staff bypass cache (scope-nya semua user). ponytail: TTL cuma jaring pengaman untuk
+# perubahan yang tidak terlihat fingerprint (edit row via update()). Upgrade path: Redis.
+
+
+def _withdrawal_transactions_cache_key(user, params):
+    scope = Q(user=user) | Q(upline_user=user)
+    tx = list(
+        Transaction.objects.filter(scope, type='WITHDRAW')
+        .values('status').annotate(c=Count('id'), mi=Max('id')).order_by('status')
+    )
+    wd = list(
+        Withdrawal.objects.filter(Q(user=user) | Q(transaction__upline_user=user))
+        .values('status').annotate(c=Count('id'), mi=Max('id'), mu=Max('updated_at')).order_by('status')
+    )
+    raw = '|'.join((
+        str(user.pk),
+        (params.get('status') or '').strip(),
+        (params.get('wallet_type') or '').strip(),
+        (params.get('start_date') or '').strip(),
+        (params.get('end_date') or '').strip(),
+        (params.get('order_num') or '').strip(),
+        str(params.get('bank_account_id') or ''),
+        str(params.get('page') or ''),
+        str(tx), str(wd),
+    ))
+    return f'withdrawal_transactions:{user.pk}:{hashlib.md5(raw.encode()).hexdigest()}'
+
+
 class WithdrawalTransactionsListView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     throttle_scope = 'transactions'
@@ -1276,6 +1326,12 @@ class WithdrawalTransactionsListView(APIView):
         description='Mengambil daftar transaksi bertipe WITHDRAW untuk user saat ini atau semua jika admin.'
     )
     def get(self, request):
+        cache_key = None
+        if not request.user.is_staff:
+            cache_key = _withdrawal_transactions_cache_key(request.user, request.query_params)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return Response(cached)
         # Base queryset: admin melihat semua; user melihat miliknya atau referral
         if request.user.is_staff:
             queryset = Transaction.objects.all()
@@ -1334,7 +1390,10 @@ class WithdrawalTransactionsListView(APIView):
         paginator.page_size = 20
         page = paginator.paginate_queryset(queryset, request, view=self)
         serializer = TransactionSerializer(page, many=True)
-        return paginator.get_paginated_response(serializer.data)
+        response = paginator.get_paginated_response(serializer.data)
+        if cache_key is not None:
+            cache.set(cache_key, response.data, WITHDRAWAL_TRANSACTIONS_CACHE_TTL)
+        return response
 
 
 class BankPayPayoutInitiateView(APIView):
@@ -1796,6 +1855,188 @@ class YuipayPayoutCallbackView(APIView):
         _reepay_handle_withdraw_callback(
             request, payload, secret_key=secret_key, trace_model=YuipayWithdrawal
         )
+        return HttpResponse("OK", content_type="text/plain")
+
+
+# ============================================================
+# Erbaopay Payout Views (api.runzeit.com, HMAC-SHA512 X-Client-*)
+# ============================================================
+
+ERBAOPAY_PAYOUT_MIN_AMOUNT = 10000
+ERBAOPAY_PAYOUT_MAX_AMOUNT = 100000000
+
+
+def _erbaopay_verify_withdraw_callback(request, secret: str) -> bool:
+    timestamp = (request.META.get("HTTP_X_CLIENT_TIME") or "").strip()
+    nonce = (request.META.get("HTTP_X_CLIENT_NONCE") or "").strip()
+    signature = (request.META.get("HTTP_X_CLIENT_SIGN") or "").strip()
+    raw_body = _reepay_withdraw_raw_body(request)
+    return erbaopay_verify_callback_signature(
+        secret, timestamp, nonce, "POST", request.path, raw_body, signature
+    )
+
+
+def _erbaopay_handle_withdraw_callback(request, payload: dict, secret_key: str | None = None):
+    """Proses webhook event 'disbursement' dari Erbaopay (payout)."""
+    gs = WithdrawalSettings.objects.order_by("-updated_at").first()
+    if secret_key is None:
+        secret_key = (gs.erbaopay_payout_secret_key or "").strip() if gs else ""
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    reference = str(data.get("reference") or "").strip()
+    if not reference:
+        return
+
+    sign_valid = _erbaopay_verify_withdraw_callback(request, secret_key)
+
+    trx = Transaction.objects.filter(trx_id=reference).first()
+    withdrawal = Withdrawal.objects.filter(transaction=trx).first() if trx else None
+    trace = ErbaopayWithdrawal.objects.filter(withdrawal=withdrawal).first() if withdrawal else None
+    if trace:
+        stored = trace.response_payload if isinstance(trace.response_payload, dict) else {}
+        stored["callback"] = {**payload, "_sign_valid": sign_valid}
+        trace.response_payload = stored
+        trace.save(update_fields=["response_payload"])
+
+    if not withdrawal or not sign_valid:
+        return
+
+    event = str(payload.get("event") or "").strip().lower()
+    if event and event != "disbursement":
+        return
+
+    status_code = str(data.get("status_code") or "").strip()
+    provider_status = str(data.get("status") or "").strip().lower()
+
+    if status_code == "00" or provider_status == "success":
+        withdrawal.status = "COMPLETED"
+        withdrawal.save(update_fields=["status"])
+    elif status_code == "01" or provider_status in ("failed", "rejected"):
+        # REJECTED memicu auto-refund di Withdrawal.save()
+        withdrawal.status = "REJECTED"
+        withdrawal.save(update_fields=["status"])
+    elif provider_status in ("pending", "awaiting_approval", "processing"):
+        if withdrawal.status != "PROCESSING":
+            withdrawal.status = "PROCESSING"
+            withdrawal.save(update_fields=["status"])
+
+
+class ErbaopayPayoutInitiateView(APIView):
+    permission_classes = [permissions.IsAdminUser]
+    throttle_scope = "withdraw_admin_initiate"
+
+    @extend_schema(summary="Inisiasi withdraw via Erbaopay (admin)")
+    def post(self, request, pk: int):
+        gs = WithdrawalSettings.objects.order_by("-updated_at").first()
+        enabled = bool(gs and gs.erbaopay_payout_enabled)
+        api_url = (gs.erbaopay_payout_api_url or "https://api.runzeit.com").strip() if gs else ""
+        api_key = (gs.erbaopay_payout_api_key or "").strip() if gs else ""
+        merchant_code = (gs.erbaopay_payout_merchant_code or "").strip() if gs else ""
+        secret_key = (gs.erbaopay_payout_secret_key or "").strip() if gs else ""
+        app_domain = _resolve_app_domain(gs)
+
+        if not enabled:
+            return Response({"detail": "Erbaopay payout tidak aktif"}, status=status.HTTP_400_BAD_REQUEST)
+        if not api_url or not api_key or not merchant_code or not secret_key:
+            return Response({"detail": "Konfigurasi Erbaopay payout belum lengkap"}, status=status.HTTP_400_BAD_REQUEST)
+        if not app_domain:
+            return Response({"detail": "Konfigurasi domain untuk callback belum diisi"}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            wd = Withdrawal.objects.select_related("user", "bank_account__bank", "transaction").get(pk=pk)
+        except Withdrawal.DoesNotExist:
+            return Response({"detail": "Withdrawal tidak ditemukan"}, status=status.HTTP_404_NOT_FOUND)
+
+        if wd.status not in ("PENDING", "PROCESSING"):
+            return Response({"detail": "Status withdrawal tidak valid untuk inisiasi"}, status=status.HTTP_400_BAD_REQUEST)
+
+        bank = getattr(getattr(wd, "bank_account", None), "bank", None)
+        bank_code = erbaopay_bank_code(getattr(bank, "code", "") or "")
+        if not bank_code:
+            bank_label = getattr(bank, "name", "") or "Bank"
+            return Response(
+                {"detail": f"{bank_label} belum didukung untuk payout Erbaopay"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        account_no = getattr(wd.bank_account, "account_number", "") or ""
+        account_name = getattr(wd.bank_account, "account_name", "") or ""
+
+        amount_raw = request.data.get("amount")
+        try:
+            amount = ppaypros_normalize_amount(amount_raw) if amount_raw is not None else ppaypros_normalize_amount(wd.net_amount or wd.amount)
+            if amount <= 0:
+                raise InvalidOperation()
+        except Exception:
+            return Response({"detail": "amount tidak valid"}, status=status.HTTP_400_BAD_REQUEST)
+
+        amount_int = int(round(float(amount)))
+        if amount_int < ERBAOPAY_PAYOUT_MIN_AMOUNT or amount_int > ERBAOPAY_PAYOUT_MAX_AMOUNT:
+            return Response(
+                {"detail": f"Nominal payout Erbaopay harus antara {ERBAOPAY_PAYOUT_MIN_AMOUNT} dan {ERBAOPAY_PAYOUT_MAX_AMOUNT}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        merchant_ref = (getattr(getattr(wd, "transaction", None), "trx_id", None) or f"WEP{wd.pk}{int(pytime.time())}")[:64]
+        payload = {
+            "amount": amount_int,
+            "account_no": account_no,
+            "bank_code": bank_code,
+            "holder_name": (account_name or "")[:100],
+            "reference": merchant_ref,
+            "webhook_url": f"https://{app_domain}/api/withdrawals/erbaopay/callback/",
+        }
+
+        trace, _ = ErbaopayWithdrawal.objects.get_or_create(withdrawal=wd, defaults={"request_params": payload})
+        if trace and not trace.request_params:
+            trace.request_params = payload
+            trace.save(update_fields=["request_params"])
+
+        resp_data, _http_status = erbaopay_post_json(
+            api_key, merchant_code, secret_key, ERBAOPAY_PAYOUT_PATH, payload, base_url=api_url
+        )
+
+        if trace:
+            stored = trace.response_payload if isinstance(trace.response_payload, dict) else {}
+            stored["initiate"] = resp_data
+            trace.response_payload = stored
+            trace.save(update_fields=["response_payload"])
+
+        if resp_data.get("success") and str(resp_data.get("code") or "0000") == "0000":
+            data = resp_data.get("data") if isinstance(resp_data.get("data"), dict) else {}
+            ref_id = str(data.get("ref_id") or "").strip()
+            if ref_id:
+                note = f"Erbaopay ref_id: {ref_id}"
+                wd.note = f"{note}\n{wd.note}" if wd.note else note
+                wd.save(update_fields=["note"])
+            wd.status = "PROCESSING"
+            wd.save(update_fields=["status"])
+            return Response(
+                {"ref_id": ref_id, "status": data.get("status") or "processing", "provider": resp_data},
+                status=status.HTTP_200_OK,
+            )
+
+        detail_msg = (
+            resp_data.get("message")
+            or resp_data.get("detail")
+            or resp_data.get("msg")
+            or "Erbaopay payout gagal"
+        )
+        return Response(
+            {"detail": detail_msg, "code": resp_data.get("code"), "provider": resp_data},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ErbaopayPayoutCallbackView(APIView):
+    permission_classes = [permissions.AllowAny]
+    throttle_scope = "gateway_callback"
+
+    @extend_schema(summary="Callback Erbaopay untuk update status withdraw")
+    def post(self, request, *args, **kwargs):
+        payload = _reepay_withdraw_callback_payload(request)
+        _erbaopay_handle_withdraw_callback(request, payload)
         return HttpResponse("OK", content_type="text/plain")
 
 

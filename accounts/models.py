@@ -404,7 +404,7 @@ class RankLevel(models.Model):
     rank = models.PositiveSmallIntegerField(unique=True)
     title = models.CharField(max_length=100, default='Rank')
     description = models.TextField(blank=True, null=True, help_text='Deskripsi untuk rank ini.')
-    badge = models.CharField(max_length=100, blank=True, null=True)
+    badge = models.ImageField(upload_to='rank_badges/', max_length=100, blank=True, null=True, help_text='Upload gambar badge untuk rank ini (PNG/JPG/WebP).')
     missions_required_total = models.PositiveIntegerField(
         help_text=(
             'Ambang jumlah progres untuk rank ini. Jika basis=missions, ini adalah total misi selesai (distinct). '

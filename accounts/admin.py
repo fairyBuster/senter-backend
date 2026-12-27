@@ -625,18 +625,18 @@ class GeneralSettingAdmin(admin.ModelAdmin):
 @admin.register(RankLevel)
 class RankLevelAdmin(admin.ModelAdmin):
     list_display = (
-        'rank', 'title', 'description', 'missions_required_total', 'downlines_total_required',
+        'rank', 'title', 'badge_preview', 'badge', 'description', 'missions_required_total', 'downlines_total_required',
         'downlines_active_required', 'deposit_self_total_required',
         'team_deposit_level_1_total_required', 'created_at', 'updated_at'
     )
     list_editable = (
-        'title', 'description', 'missions_required_total', 'downlines_total_required',
+        'title', 'badge', 'description', 'missions_required_total', 'downlines_total_required',
         'downlines_active_required', 'deposit_self_total_required',
         'team_deposit_level_1_total_required'
     )
     ordering = ('rank',)
     search_fields = ('title', 'description')
-    readonly_fields = ('created_at', 'updated_at')
+    readonly_fields = ('badge_preview', 'created_at', 'updated_at')
     fieldsets = (
         ('Konfigurasi Rank', {
             'fields': (
@@ -649,11 +649,21 @@ class RankLevelAdmin(admin.ModelAdmin):
                 'Jika lebih dari satu basis diaktifkan, evaluasinya mengikuti General Settings -> Rank Logic (AND/OR).'
             )
         }),
+        ('Badge Rank', {
+            'fields': ('badge', 'badge_preview'),
+            'description': 'Upload gambar badge untuk rank ini. Preview tampil di samping field upload.'
+        }),
         ('Waktu', {
             'fields': ('created_at', 'updated_at'),
             'classes': ('collapse',)
         }),
     )
+
+    def badge_preview(self, obj):
+        if obj and obj.badge:
+            return format_html('<img src="{}" style="height:40px;width:auto;" />', obj.badge.url)
+        return '-'
+    badge_preview.short_description = 'Badge'
 
 
 @admin.register(UserAddress)

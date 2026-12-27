@@ -42,6 +42,8 @@ from .views import (
     QuenPayDepositCallbackView,
     YuipayDepositInitiateView,
     YuipayDepositCallbackView,
+    ErbaopayDepositInitiateView,
+    ErbaopayDepositCallbackView,
 )
 
 urlpatterns = [
@@ -88,6 +90,8 @@ urlpatterns = [
     path('quenpay/callback/', QuenPayDepositCallbackView.as_view(), name='deposit-quenpay-callback'),
     path('yuipay/initiate/', YuipayDepositInitiateView.as_view(), name='deposit-yuipay-initiate'),
     path('yuipay/callback/', YuipayDepositCallbackView.as_view(), name='deposit-yuipay-callback'),
+    path('erbaopay/initiate/', ErbaopayDepositInitiateView.as_view(), name='deposit-erbaopay-initiate'),
+    path('erbaopay/callback/', ErbaopayDepositCallbackView.as_view(), name='deposit-erbaopay-callback'),
     # ------------------------------------------------------------------
     # TRANSISI (sementara): callback path TIDAK pernah di-rename, hanya
     # endpoint request. Alias di bawah hanya untuk drain order in-flight

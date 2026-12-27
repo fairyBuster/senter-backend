@@ -597,6 +597,7 @@ class DownlineStatsResponseSerializer(serializers.Serializer):
 
 
 class RankLevelSerializer(serializers.ModelSerializer):
+    badge = serializers.SerializerMethodField()
     is_current_rank = serializers.SerializerMethodField()
     is_unlocked = serializers.SerializerMethodField()
     user_progress_val = serializers.SerializerMethodField()
@@ -611,6 +612,7 @@ class RankLevelSerializer(serializers.ModelSerializer):
         fields = (
             'rank',
             'title',
+            'badge',
             'description',
             'missions_required_total',
             'downlines_total_required',
@@ -626,6 +628,18 @@ class RankLevelSerializer(serializers.ModelSerializer):
             'user_progress_deposit_self_total',
             'user_progress_team_deposit_level_1_total',
         )
+
+    def get_badge(self, obj):
+        if not obj.badge:
+            return None
+        try:
+            url = obj.badge.url
+        except ValueError:
+            return None
+        request = self.context.get('request')
+        if request is not None:
+            return request.build_absolute_uri(url)
+        return url
 
     def get_is_current_rank(self, obj):
         request = self.context.get('request')

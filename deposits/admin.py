@@ -8,7 +8,7 @@ from django.utils import timezone
 @admin.register(GatewaySettings)
 class GatewaySettingsAdmin(admin.ModelAdmin):
     list_display = (
-        'default_wallet_type', 'app_domain', 'min_deposit_amount', 'max_deposit_amount', 'usd_gateway_min_deposit_amount', 'usd_gateway_max_deposit_amount', 'jayapay_enabled', 'jayapay_ph_enabled', 'klikpay_enabled', 'usd_gateway_enabled', 'ppaypros_enabled', 'clienthub_enabled', 'sitransferhub_enabled', 'atpay_enabled', 'bankpay_enabled', 'qris_enabled', 'reepay_enabled', 'ffpay_enabled', 'lpay_enabled', 'mgm_enabled', 'quenpay_enabled', 'yuipay_enabled', 'updated_at'
+        'default_wallet_type', 'app_domain', 'min_deposit_amount', 'max_deposit_amount', 'usd_gateway_min_deposit_amount', 'usd_gateway_max_deposit_amount', 'jayapay_enabled', 'jayapay_ph_enabled', 'klikpay_enabled', 'usd_gateway_enabled', 'ppaypros_enabled', 'clienthub_enabled', 'sitransferhub_enabled', 'atpay_enabled', 'bankpay_enabled', 'qris_enabled', 'reepay_enabled', 'ffpay_enabled', 'lpay_enabled', 'mgm_enabled', 'quenpay_enabled', 'yuipay_enabled', 'erbaopay_enabled', 'updated_at'
     )
     readonly_fields = ('updated_at',)
 
@@ -17,7 +17,7 @@ class GatewaySettingsAdmin(admin.ModelAdmin):
         return not GatewaySettings.objects.exists()
     fieldsets = (
         ('Global', {
-            'fields': ('default_wallet_type', 'app_domain', 'min_deposit_amount', 'max_deposit_amount', 'jayapay_enabled', 'jayapay_ph_enabled', 'klikpay_enabled', 'usd_gateway_enabled', 'ppaypros_enabled', 'clienthub_enabled', 'sitransferhub_enabled', 'atpay_enabled', 'bankpay_enabled', 'qris_enabled', 'reepay_enabled', 'ffpay_enabled', 'lpay_enabled', 'mgm_enabled', 'quenpay_enabled', 'yuipay_enabled')
+            'fields': ('default_wallet_type', 'app_domain', 'min_deposit_amount', 'max_deposit_amount', 'jayapay_enabled', 'jayapay_ph_enabled', 'klikpay_enabled', 'usd_gateway_enabled', 'ppaypros_enabled', 'clienthub_enabled', 'sitransferhub_enabled', 'atpay_enabled', 'bankpay_enabled', 'qris_enabled', 'reepay_enabled', 'ffpay_enabled', 'lpay_enabled', 'mgm_enabled', 'quenpay_enabled', 'yuipay_enabled', 'erbaopay_enabled')
         }),
         ('Jayapay', {
             'fields': (
@@ -185,6 +185,18 @@ class GatewaySettingsAdmin(admin.ModelAdmin):
             ),
             'description': 'Konfigurasi Yuipay (montfara.vip). Auth HMAC-SHA256 via header X-API-Key, X-Merchant-Code, X-Timestamp, X-Signature. '
                            'Callback: /api/deposits/yuipay/callback/ (dikirim per request lewat callback_url, butuh app_domain terisi).'
+        }),
+        ('Erbaopay', {
+            'fields': (
+                'erbaopay_api_url',
+                'erbaopay_api_key',
+                'erbaopay_merchant_code',
+                'erbaopay_secret_key',
+                'erbaopay_redirect_url',
+            ),
+            'description': 'Konfigurasi Erbaopay (api.runzeit.com). Auth HMAC-SHA512 via header X-Client-Key, X-Client-Merchant, '
+                           'X-Client-Time, X-Client-Nonce, X-Client-Sign. Pay-in POST /gateway/v2/payin. '
+                           'Callback: /api/deposits/erbaopay/callback/ (dikirim per request lewat webhook_url, butuh app_domain terisi).'
         }),
     )
 

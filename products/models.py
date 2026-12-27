@@ -832,3 +832,23 @@ class CoinPriceSnapshot(models.Model):
         ordering = ['day']
         unique_together = ['coin', 'day']
 
+
+class ChartPriceSnapshot(models.Model):
+    """Titik harga non-harian (intraday/mingguan/bulanan/tahunan) untuk grafik produk.
+
+    Key menyimpan simbol|interval|range supaya data tiap kombinasi tidak saling
+    timpa, dan tetap tersedia saat Yahoo Finance kena rate limit.
+    """
+    key = models.CharField(max_length=40, db_index=True, help_text='Simbol|interval|range, mis. XOM|1h|7d')
+    ts = models.DateTimeField()
+    price_usd = models.DecimalField(max_digits=28, decimal_places=12)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.key} {self.ts}: {self.price_usd}"
+
+    class Meta:
+        db_table = 'chart_price_snapshots'
+        ordering = ['ts']
+        unique_together = ['key', 'ts']
+

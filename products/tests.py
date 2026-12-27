@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -8,7 +8,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from .crypto_prices import get_chart
+from .crypto_prices import get_chart, get_chart_series
 from .models import CoinPriceSnapshot, Investment, Product, Transaction
 
 
@@ -508,4 +508,133 @@ class CoinChartFallbackTest(TestCase):
 
     def test_coin_tanpa_mapping(self):
         self.assertIsNone(get_chart("TIDAKADA", 7))
+
+    def test_yahoo_dipakai_untuk_produk_saham(self):
+        ts = int(timezone.now().timestamp())
+        fake = {"chart": {"result": [{
+            "timestamp": [ts - 86400, ts],
+            "indicators": {"quote": [{"close": [100.0, 101.5]}]},
+        }]}}
+        with patch("products.crypto_prices.requests.get") as mocked:
+            mocked.return_value.status_code = 200
+            mocked.return_value.json.return_value = fake
+            rows, source = get_chart("POG", 7)
+
+        self.assertIn("0857.HK", mocked.call_args.args[0])
+        self.assertEqual(source, "yahoo")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["price_usd"], Decimal("101.5"))
+
+    def test_yahoo_429_pakai_snapshot_tersimpan(self):
+        day = timezone.now().date() - timedelta(days=1)
+        CoinPriceSnapshot.objects.create(coin="GC=F", day=day, price_usd=Decimal("2400.50"))
+        CoinPriceSnapshot.objects.update(updated_at=timezone.now() - timedelta(hours=2))
+
+        with patch("products.crypto_prices.requests.get") as mocked:
+            mocked.return_value.status_code = 429
+            rows, source = get_chart("GC1!", 7)
+
+        self.assertEqual(source, "cache")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["price_usd"], Decimal("2400.50"))
+
+    @override_settings(BYPASS_DOMAIN_IP_SECURITY=True)
+    def test_endpoint_chart_produk_saham_200(self):
+        product = Product.objects.create(
+            name="XOM", description="Exxon", price=Decimal("1200000.00"), status=1,
+            purchase_limit=1, stock=10, stock_enabled=True, max_purchase_count=1,
+            profit_type="fixed", profit_rate=Decimal("1.00"), profit_method="manual",
+            duration=1, balance_source="balance", claim_reset_mode="after_purchase",
+        )
+        ts = int(timezone.now().timestamp())
+        fake = {"chart": {"result": [{
+            "timestamp": [ts - 86400, ts],
+            "indicators": {"quote": [{"close": [110.0, 112.25]}]},
+        }]}}
+        user = get_user_model().objects.create_user(
+            username="chart-user", phone="81110000999", email="chart@example.com", password="pass123",
+        )
+        client = APIClient()
+        client.force_authenticate(user)
+        with patch("products.crypto_prices.requests.get") as mocked:
+            mocked.return_value.status_code = 200
+            mocked.return_value.json.return_value = fake
+            resp = client.get(f"/api/products/{product.id}/chart/?days=7")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["source"], "yahoo")
+        self.assertEqual(resp.data["range"], "7d")
+        self.assertEqual(resp.data["interval"], "1h")
+        self.assertEqual(len(resp.data["series"]), 2)
+        self.assertIn("datetime", resp.data["series"][0])
+
+    def _chart_fixture(self, name="XOM"):
+        product = Product.objects.create(
+            name=name, description="Chart test", price=Decimal("1200000.00"), status=1,
+            purchase_limit=1, stock=10, stock_enabled=True, max_purchase_count=1,
+            profit_type="fixed", profit_rate=Decimal("1.00"), profit_method="manual",
+            duration=1, balance_source="balance", claim_reset_mode="after_purchase",
+        )
+        user = get_user_model().objects.create_user(
+            username=f"chart-{name.lower()}", phone="81110000888",
+            email="chart2@example.com", password="pass123",
+        )
+        client = APIClient()
+        client.force_authenticate(user)
+        return product, client
+
+    @override_settings(BYPASS_DOMAIN_IP_SECURITY=True)
+    def test_endpoint_range_1d_interval_1m_dan_cache(self):
+        product, client = self._chart_fixture()
+        ts = int(timezone.now().timestamp())
+        fake = {"chart": {"result": [{
+            "timestamp": [ts - 120, ts - 60, ts],
+            "indicators": {"quote": [{"close": [100.0, 100.5, 101.0]}]},
+        }]}}
+        with patch("products.crypto_prices.requests.get") as mocked:
+            mocked.return_value.status_code = 200
+            mocked.return_value.json.return_value = fake
+            resp = client.get(f"/api/products/{product.id}/chart/?range=1d&interval=1m")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["range"], "1d")
+        self.assertEqual(resp.data["interval"], "1m")
+        self.assertEqual(len(resp.data["series"]), 3)
+        self.assertEqual(mocked.call_args.kwargs["params"], {"range": "1d", "interval": "1m"})
+        first = resp.data["series"][0]
+        self.assertRegex(first["datetime"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertIsInstance(first["timestamp"], int)
+        self.assertEqual(first["day"], first["datetime"][:10])
+
+        with patch("products.crypto_prices.requests.get") as mocked2:
+            resp2 = client.get(f"/api/products/{product.id}/chart/?range=1d&interval=1m")
+        mocked2.assert_not_called()
+        self.assertEqual(resp2.data["source"], "cache")
+        self.assertEqual(len(resp2.data["series"]), 3)
+
+    def test_interval_1y_agregasi_tahunan(self):
+        dates = [
+            (datetime(2024, 11, 29, 16, 0, tzinfo=dt_timezone.utc), 10.0),
+            (datetime(2025, 12, 31, 16, 0, tzinfo=dt_timezone.utc), 20.0),
+            (datetime(2026, 1, 30, 16, 0, tzinfo=dt_timezone.utc), 25.0),
+            (datetime(2026, 12, 24, 16, 0, tzinfo=dt_timezone.utc), 30.0),
+        ]
+        fake = {"chart": {"result": [{
+            "timestamp": [int(dt.timestamp()) for dt, _ in dates],
+            "indicators": {"quote": [{"close": [p for _, p in dates]}]},
+        }]}}
+        with patch("products.crypto_prices.requests.get") as mocked:
+            mocked.return_value.status_code = 200
+            mocked.return_value.json.return_value = fake
+            rows, source, interval = get_chart_series("XOM", "max", "1y")
+        self.assertEqual(mocked.call_args.kwargs["params"], {"range": "max", "interval": "1mo"})
+        self.assertEqual(interval, "1y")
+        self.assertEqual(source, "yahoo")
+        self.assertEqual([r["price_usd"] for r in rows], [Decimal("10"), Decimal("20"), Decimal("30")])
+        self.assertEqual([r["day"].year for r in rows], [2024, 2025, 2026])
+
+    @override_settings(BYPASS_DOMAIN_IP_SECURITY=True)
+    def test_interval_1m_range_1y_ditolak(self):
+        product, client = self._chart_fixture("XOM")
+        resp = client.get(f"/api/products/{product.id}/chart/?range=1y&interval=1m")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("maksimal 7", resp.data["detail"])
 

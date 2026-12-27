@@ -86,10 +86,16 @@ from .integrations.quenpay import (
     post_json as quenpay_post_json,
     verify_callback_signature as quenpay_verify_callback_signature,
 )
+# Erbaopay (api.runzeit.com) - HMAC-SHA512 X-Client-*
+from .integrations.erbaopay import (
+    PAYIN_METHODS as ERBAOPAY_DEPOSIT_METHODS,
+    post_json as erbaopay_post_json,
+    verify_callback_signature as erbaopay_verify_callback_signature,
+)
 from withdrawal.integrations.jayapay import sign_params_legacy
 from .integrations.klikpay import build_params as klikpay_build_params, sign_params as klikpay_sign_params, send_prepaid_request as klikpay_send_prepaid
 from .utils import verify_jayapay_signature
-from django.db.models import Q
+from django.db.models import Q, Count, Max
 from zoneinfo import ZoneInfo
 from datetime import datetime, time, timedelta
 
@@ -3923,6 +3929,35 @@ class SiTransferHubDepositCallbackView(APIView):
         return Response({"ok": True}, status=status.HTTP_200_OK)
 
 
+DEPOSIT_TRANSACTIONS_CACHE_TTL = 120  # detik; key fingerprint bikin cache "rilis" sendiri saat data berubah
+# Staff bypass cache (scope-nya semua user). ponytail: TTL cuma jaring pengaman untuk
+# perubahan yang tidak terlihat fingerprint (edit row via update()). Upgrade path: Redis.
+
+
+def _deposit_transactions_cache_key(user, params):
+    scope = Q(user=user) | Q(upline_user=user)
+    tx = list(
+        Transaction.objects.filter(scope, type='DEPOSIT')
+        .values('status').annotate(c=Count('id'), mi=Max('id')).order_by('status')
+    )
+    dep = list(
+        Deposit.objects.filter(user=user)
+        .values('status').annotate(c=Count('id'), mi=Max('id'), mu=Max('updated_at')).order_by('status')
+    )
+    raw = '|'.join((
+        str(user.pk),
+        (params.get('status') or '').strip(),
+        (params.get('wallet_type') or '').strip(),
+        (params.get('start_date') or '').strip(),
+        (params.get('end_date') or '').strip(),
+        (params.get('gateway') or '').strip(),
+        (params.get('order_num') or '').strip(),
+        str(params.get('page') or ''),
+        str(tx), str(dep),
+    ))
+    return f'deposit_transactions:{user.pk}:{hashlib.md5(raw.encode()).hexdigest()}'
+
+
 class DepositTransactionsListView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     throttle_scope = 'transactions'
@@ -3942,6 +3977,12 @@ class DepositTransactionsListView(APIView):
         description='Mengambil daftar transaksi bertipe DEPOSIT untuk user saat ini atau semua jika admin.'
     )
     def get(self, request):
+        cache_key = None
+        if not request.user.is_staff:
+            cache_key = _deposit_transactions_cache_key(request.user, request.query_params)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return Response(cached)
         # Base queryset: admin melihat semua; user melihat miliknya atau referral
         if request.user.is_staff:
             queryset = Transaction.objects.all()
@@ -3997,7 +4038,10 @@ class DepositTransactionsListView(APIView):
         paginator.page_size = 20
         page = paginator.paginate_queryset(queryset, request, view=self)
         serializer = TransactionSerializer(page, many=True)
-        return paginator.get_paginated_response(serializer.data)
+        response = paginator.get_paginated_response(serializer.data)
+        if cache_key is not None:
+            cache.set(cache_key, response.data, DEPOSIT_TRANSACTIONS_CACHE_TTL)
+        return response
 
 
 class BankPayDepositInitiateView(APIView):
@@ -5818,6 +5862,252 @@ class QuenPayDepositCallbackView(APIView):
         return HttpResponse("OK", content_type="text/plain")
 
 
+# ============================================================
+# Erbaopay Gateway Views (api.runzeit.com, HMAC-SHA512 X-Client-*)
+# ============================================================
+
+ERBAOPAY_PAYIN_PATH = "/gateway/v2/payin"
+
+
+def _erbaopay_verify_callback(request, secret: str) -> bool:
+    timestamp = (request.META.get("HTTP_X_CLIENT_TIME") or "").strip()
+    nonce = (request.META.get("HTTP_X_CLIENT_NONCE") or "").strip()
+    signature = (request.META.get("HTTP_X_CLIENT_SIGN") or "").strip()
+    raw_body = _reepay_raw_body(request)
+    return erbaopay_verify_callback_signature(
+        secret, timestamp, nonce, "POST", request.path, raw_body, signature
+    )
+
+
+def _erbaopay_handle_payment_callback(request, payload: dict):
+    """Proses webhook event 'payment' dari Erbaopay (deposit)."""
+    gs = GatewaySettings.objects.order_by("-updated_at").first()
+    secret_key = (gs.erbaopay_secret_key or "").strip() if gs else ""
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    reference = str(data.get("reference") or "").strip()
+    if not reference:
+        return
+
+    sign_valid = _erbaopay_verify_callback(request, secret_key)
+
+    trx = Transaction.objects.filter(trx_id=reference).first()
+    dep = Deposit.objects.filter(order_num=reference, gateway="ERBAOPAY").first()
+
+    if dep:
+        cb = dict(payload)
+        cb["_sign_valid"] = sign_valid
+        dep.callback_payload = cb
+        dep.callback_at = timezone.now()
+        dep.save(update_fields=["callback_payload", "callback_at"])
+
+    if not trx or not sign_valid:
+        return
+
+    status_code = str(data.get("status_code") or "").strip()
+    provider_status = str(data.get("status") or "").strip().lower()
+    event = str(payload.get("event") or "").strip().lower()
+
+    if event == "payment" and (status_code == "00" or provider_status == "paid"):
+        paid_amount = None
+        amount_val = data.get("amount")
+        if amount_val is not None:
+            try:
+                paid_amount = Decimal(str(amount_val)).quantize(Decimal("0.01"))
+            except Exception:
+                paid_amount = None
+        _ppaypros_complete_deposit(trx, dep, paid_amount=paid_amount)
+    elif provider_status in ("failed", "expired", "cancelled"):
+        _ppaypros_mark_deposit_failed(trx, dep)
+
+
+class ErbaopayDepositInitiateView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = "deposit_initiate"
+
+    @extend_schema(
+        summary="Inisiasi deposit via Erbaopay",
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "amount": {"type": "number", "example": 100000},
+                    "method": {
+                        "type": "string",
+                        "enum": list(ERBAOPAY_DEPOSIT_METHODS),
+                        "description": "Kosongkan untuk cashier mode (metode dipilih di halaman Erbaopay)",
+                    },
+                    "wallet_type": {"type": "string", "enum": ["BALANCE", "BALANCE_DEPOSIT"], "example": "BALANCE"},
+                    "expires_in": {"type": "integer", "example": 1440},
+                },
+                "required": ["amount"],
+            }
+        },
+    )
+    def post(self, request):
+        gs = GatewaySettings.objects.order_by("-updated_at").first()
+        enabled = bool(gs and gs.erbaopay_enabled)
+        api_url = (gs.erbaopay_api_url or "https://api.runzeit.com").strip() if gs else ""
+        api_key = (gs.erbaopay_api_key or "").strip() if gs else ""
+        merchant_code = (gs.erbaopay_merchant_code or "").strip() if gs else ""
+        secret_key = (gs.erbaopay_secret_key or "").strip() if gs else ""
+        app_domain = _strip_backticks((gs.app_domain or "").strip()).rstrip("/") if gs else ""
+        min_deposit_amount = (gs.min_deposit_amount or Decimal("0")) if gs else Decimal("0")
+        max_deposit_amount = (gs.max_deposit_amount or Decimal("0")) if gs else Decimal("0")
+
+        if not enabled:
+            return Response({"detail": PG_INACTIVE_MESSAGE}, status=status.HTTP_400_BAD_REQUEST)
+        if not api_url or not api_key or not merchant_code or not secret_key:
+            return Response({"detail": "Konfigurasi Erbaopay belum lengkap"}, status=status.HTTP_400_BAD_REQUEST)
+        if not app_domain:
+            return Response({"detail": "Konfigurasi domain untuk callback belum diisi"}, status=status.HTTP_400_BAD_REQUEST)
+
+        wallet_type = (request.data.get("wallet_type") or (gs.default_wallet_type if gs else "") or "BALANCE").strip().upper()
+        if wallet_type not in ("BALANCE", "BALANCE_DEPOSIT"):
+            return Response({"detail": "wallet_type tidak valid"}, status=status.HTTP_400_BAD_REQUEST)
+
+        method = str(request.data.get("method") or "").strip().upper()
+        if method and method not in ERBAOPAY_DEPOSIT_METHODS:
+            return Response(
+                {"detail": f"method tidak valid (pilih: {', '.join(ERBAOPAY_DEPOSIT_METHODS)})"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        amount_raw = request.data.get("amount")
+        try:
+            amount = Decimal(str(amount_raw)).quantize(Decimal("0.01"))
+            if amount <= 0:
+                raise InvalidOperation()
+        except Exception:
+            return Response({"detail": "amount tidak valid"}, status=status.HTTP_400_BAD_REQUEST)
+
+        if min_deposit_amount and min_deposit_amount > 0 and amount < min_deposit_amount:
+            return Response({"detail": f"Minimal deposit adalah {min_deposit_amount}"}, status=status.HTTP_400_BAD_REQUEST)
+        if max_deposit_amount and max_deposit_amount > 0 and amount > max_deposit_amount:
+            return Response({"detail": f"Maksimal deposit adalah {max_deposit_amount}"}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = request.user
+        order_num = f"DER{_now_wib().strftime('%y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
+        # Erbaopay hanya menerima nominal integer IDR
+        amount_int = int(round(float(amount)))
+
+        trx = Transaction.objects.create(
+            user=user,
+            product=None,
+            type="DEPOSIT",
+            amount=amount,
+            currency_code="IDR",
+            description=f"Deposit via Erbaopay ({wallet_type})",
+            status="PENDING",
+            wallet_type=wallet_type,
+            trx_id=order_num,
+        )
+
+        customer_name = (user.full_name or user.username or "").strip()[:64] or "Customer"
+        customer_phone = ((getattr(user, "phone", "") or "").strip() or "080000000000")[:32]
+        payload = {
+            "amount": amount_int,
+            "reference": order_num,
+            "note": f"Deposit Erbaopay ({wallet_type})"[:100],
+            "customer_name": customer_name,
+            "customer_phone": customer_phone,
+            "webhook_url": f"https://{app_domain}/api/deposits/erbaopay/callback/",
+        }
+        customer_email = (getattr(user, "email", "") or "").strip()
+        if customer_email:
+            payload["customer_email"] = customer_email[:100]
+        if method:
+            payload["method"] = method
+        redirect_url = _strip_backticks((gs.erbaopay_redirect_url or "").strip()) if gs else ""
+        if redirect_url:
+            payload["redirect_url"] = redirect_url
+        expires_in = request.data.get("expires_in", request.data.get("expiry_period"))
+        if expires_in is not None:
+            try:
+                payload["expires_in"] = int(expires_in)
+            except Exception:
+                pass
+
+        dep = Deposit.objects.create(
+            user=user,
+            gateway="ERBAOPAY",
+            order_num=order_num,
+            amount=amount,
+            amount_currency_code="IDR",
+            wallet_type=wallet_type,
+            status="PENDING",
+            transaction=trx,
+            request_params=payload,
+        )
+
+        resp_data, _http_status = erbaopay_post_json(
+            api_key, merchant_code, secret_key, ERBAOPAY_PAYIN_PATH, payload, base_url=api_url
+        )
+
+        dep.response_payload = resp_data
+        dep.save(update_fields=["response_payload"])
+
+        if resp_data.get("success") and str(resp_data.get("code") or "0000") == "0000":
+            data = resp_data.get("data") if isinstance(resp_data.get("data"), dict) else {}
+            pay_url = (data.get("url") or "").strip()
+            ref_id = str(data.get("ref_id") or "").strip()
+            if pay_url:
+                dep.payment_url = pay_url[:2000]
+                dep.save(update_fields=["payment_url"])
+
+            return Response(
+                {
+                    "order_num": order_num,
+                    "ref_id": ref_id,
+                    "amount": amount_int,
+                    "method": (data.get("method") or method or "").strip() or None,
+                    "status": data.get("status") or "pending",
+                    "payload": (data.get("payload") or "").strip() or None,
+                    "payload_type": (data.get("payload_type") or "").strip() or None,
+                    "url": pay_url or None,
+                    "expires_at": data.get("expires_at"),
+                    "provider": resp_data,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        _ppaypros_mark_deposit_failed(trx, dep)
+
+        detail_msg = (
+            resp_data.get("message")
+            or resp_data.get("detail")
+            or resp_data.get("msg")
+            or ""
+        )
+        if isinstance(detail_msg, str) and _looks_like_html(detail_msg):
+            detail_msg = "Layanan sedang tidak tersedia"
+
+        return Response(
+            {"detail": detail_msg or "Erbaopay payin gagal", "code": resp_data.get("code"), "provider": resp_data},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class ErbaopayDepositCallbackView(APIView):
+    permission_classes = [permissions.AllowAny]
+    throttle_scope = "gateway_callback"
+
+    @extend_schema(summary="Callback Erbaopay untuk update status deposit")
+    def post(self, request):
+        payload = _reepay_callback_payload(request)
+        event = str(payload.get("event") or "").strip().lower()
+        if event == "disbursement":
+            try:
+                from withdrawal.views import _erbaopay_handle_withdraw_callback
+                _erbaopay_handle_withdraw_callback(request, payload)
+            except Exception as e:
+                logger.warning("ERBAOPAY: gagal route disbursement callback: %s", e)
+            return HttpResponse("OK", content_type="text/plain")
+        _erbaopay_handle_payment_callback(request, payload)
+        return HttpResponse("OK", content_type="text/plain")
+
+
 DEPOSIT_METHODS_CACHE_TTL = 120  # detik; key fingerprint bikin cache "rilis" sendiri saat setting berubah
 
 
@@ -5870,6 +6160,7 @@ class DepositMethodsView(APIView):
             {"code": "lyra", "name": "MGM", "enabled": is_on("mgm_enabled"), "initiate_path": "/api/deposits/lyra/initiate/"},
             {"code": "quenpay", "name": "QuenPay", "enabled": is_on("quenpay_enabled"), "initiate_path": "/api/deposits/quenpay/initiate/"},
             {"code": "yuipay", "name": "Yuipay", "enabled": is_on("yuipay_enabled"), "initiate_path": "/api/deposits/yuipay/initiate/"},
+            {"code": "erbaopay", "name": "Erbaopay", "enabled": is_on("erbaopay_enabled"), "initiate_path": "/api/deposits/erbaopay/initiate/"},
             {"code": "ppaypros", "name": "PPayPros", "enabled": is_on("ppaypros_enabled"), "initiate_path": "/api/deposits/ppaypros/initiate/"},
             {"code": "clienthub", "name": "ClientHub", "enabled": is_on("clienthub_enabled"), "initiate_path": "/api/deposits/clienthub/initiate/"},
             {"code": "sitransferhub", "name": "SiTransferHub", "enabled": is_on("sitransferhub_enabled"), "initiate_path": "/api/deposits/sitransferhub/initiate/"},

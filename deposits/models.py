@@ -137,6 +137,14 @@ class GatewaySettings(models.Model):
     quenpay_api_key = models.CharField(max_length=255, blank=True, default='', help_text='X-Quen-Api-Key merchant dari halaman API & Callback')
     quenpay_secret_key = models.CharField(max_length=512, blank=True, default='', help_text='API Secret untuk HMAC-SHA256 (canonical string request & callback)')
 
+    # Erbaopay (api.runzeit.com) pay-in - HMAC-SHA512 X-Client-*
+    erbaopay_enabled = models.BooleanField(default=False)
+    erbaopay_api_url = models.CharField(max_length=255, blank=True, default='https://api.runzeit.com', help_text='Base URL Erbaopay')
+    erbaopay_api_key = models.CharField(max_length=255, blank=True, default='', help_text='X-Client-Key (ek_...)')
+    erbaopay_merchant_code = models.CharField(max_length=100, blank=True, default='', help_text='X-Client-Merchant (MCH-....)')
+    erbaopay_secret_key = models.CharField(max_length=512, blank=True, default='', help_text='Secret untuk HMAC-SHA512 (request & callback)')
+    erbaopay_redirect_url = models.CharField(max_length=512, blank=True, default='', help_text='URL redirect setelah pembayaran selesai (opsional)')
+
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
@@ -270,6 +278,7 @@ class Deposit(models.Model):
         ('MGM', 'MGM Pay'),
         ('QUENPAY', 'QuenPay'),
         ('YUIPAY', 'Yuipay'),
+        ('ERBAOPAY', 'Erbaopay'),
     ]
     WALLET_CHOICES = [
         ('BALANCE', 'Balance'),

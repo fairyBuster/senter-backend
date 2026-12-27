@@ -24,7 +24,7 @@ from rest_framework import serializers
 import uuid
 import hashlib
 from zoneinfo import ZoneInfo
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone as dt_timezone
 
 # Tags for API documentation
 USER_TAG = "User API"
@@ -230,6 +230,21 @@ class ProductViewSet(viewsets.ModelViewSet):
             }
             cache.set(_products_list_cache_key(request.user, request.query_params), payload, PRODUCTS_LIST_CACHE_TTL)
         return Response(payload)
+
+    def retrieve(self, request, *args, **kwargs):
+        """Detail produk (di-cache; rilis otomatis saat data produk berubah)"""
+        pk = kwargs.get('pk')
+        cache_key = None
+        if str(pk).isdigit():
+            fp = Product.objects.filter(pk=pk).values().first()
+            cache_key = f'product_detail:{pk}:{hashlib.md5(str(fp).encode()).hexdigest()}'
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return Response(cached)
+        response = super().retrieve(request, *args, **kwargs)
+        if cache_key is not None and response.status_code == 200:
+            cache.set(cache_key, response.data, PRODUCTS_LIST_CACHE_TTL)
+        return response
     
     @extend_schema(
         tags=[USER_TAG],
@@ -556,45 +571,95 @@ class ProductViewSet(viewsets.ModelViewSet):
     @extend_schema(
         tags=[USER_TAG],
         description=(
-            'Grafik harga coin produk untuk 7/14/30/90 hari. '
-            'Kalau CoinGecko kena rate limit, dipakai harga harian terakhir yang tersimpan.'
+            'Series harga produk. Saham/futures/index diambil dari Yahoo Finance dan mendukung '
+            'range + interval bebas: per menit (range=1d&interval=1m), per jam '
+            '(range=7d&interval=1h), per minggu (range=1y&interval=1wk), per bulan '
+            '(range=5y&interval=1mo), per tahun (range=max&interval=1y). '
+            'Parameter days tetap didukung (default 7 -> interval 1h) untuk kompatibilitas. '
+            'Kalau sumber eksternal kena rate limit, dipakai snapshot terakhir yang tersimpan.'
         ),
         parameters=[
             OpenApiParameter(
                 'days', OpenApiTypes.INT, OpenApiParameter.QUERY, default=7,
-                description='7, 14, 30, atau 90 hari',
-                enum=[7, 14, 30, 90],
-            )
+                description='Jumlah hari (legacy, 1-3650). Interval dipilih otomatis: <=1 1m, <=7 1h, <=90 1d, <=365 1wk, <=1825 1mo, >1825 1y',
+            ),
+            OpenApiParameter(
+                'range', OpenApiTypes.STR, OpenApiParameter.QUERY,
+                description='Window waktu (mengalahkan days)',
+                enum=["1d", "5d", "7d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "max"],
+            ),
+            OpenApiParameter(
+                'interval', OpenApiTypes.STR, OpenApiParameter.QUERY,
+                description='Granularitas titik harga',
+                enum=["1m", "5m", "15m", "30m", "1h", "1d", "1wk", "1mo", "1y"],
+            ),
         ],
-        responses={200: OpenApiResponse(description='Series harga harian (USD + IDR)')},
+        responses={200: OpenApiResponse(description='Series harga (USD + IDR) dengan day, datetime, timestamp')},
     )
     @action(detail=True, methods=['get'], url_path='chart')
     def chart(self, request, pk=None):
-        from .crypto_prices import CHART_DAYS, get_chart
+        from .crypto_prices import (
+            DEFAULT_INTERVAL_BY_RANGE, INTERVAL_MAX_DAYS, RANGE_DAYS,
+            YAHOO_INTERVALS, YAHOO_RANGES, get_chart_series, range_for_days,
+        )
 
         product = self.get_object()
-        try:
-            days = int(request.query_params.get('days', CHART_DAYS[0]))
-        except (TypeError, ValueError):
-            days = 0
-        if days not in CHART_DAYS:
+        range_param = request.query_params.get('range')
+        if range_param:
+            range_str = range_param.strip().lower()
+            if range_str not in YAHOO_RANGES:
+                return Response(
+                    {'detail': f'range harus salah satu dari {list(YAHOO_RANGES)}'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            days = RANGE_DAYS.get(range_str)
+        else:
+            try:
+                days = int(request.query_params.get('days', 7))
+            except (TypeError, ValueError):
+                days = 0
+            if days < 1 or days > 3650:
+                return Response(
+                    {'detail': 'days harus antara 1 dan 3650'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            range_str = range_for_days(days)
+
+        interval = (request.query_params.get('interval') or '').strip().lower()
+        if interval == '60m':
+            interval = '1h'
+        if not interval:
+            interval = DEFAULT_INTERVAL_BY_RANGE.get(range_str, '1d')
+        if interval not in YAHOO_INTERVALS:
             return Response(
-                {'detail': f'days harus salah satu dari {list(CHART_DAYS)}'},
+                {'detail': f'interval harus salah satu dari {list(YAHOO_INTERVALS)}'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        max_days = INTERVAL_MAX_DAYS.get(interval)
+        if max_days and (range_str == 'max' or (RANGE_DAYS.get(range_str) or 0) > max_days):
+            return Response(
+                {'detail': f'interval {interval} hanya untuk range maksimal {max_days} hari'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        result = get_chart(product.name, days)
+        result = get_chart_series(product.name, range_str, interval)
         if result is None:
             return Response(
                 {'detail': f"Grafik tidak tersedia untuk produk '{product.name}'"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        rows, source = result
+        rows, source, effective_interval = result
         idr_rate = _usd_to_idr_rate()
         series = []
         for row in rows:
-            item = {'day': row['day'], 'price_usd': float(row['price_usd'])}
+            ts = row['ts']
+            item = {
+                'day': row['day'].isoformat(),
+                'datetime': ts.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'timestamp': int(ts.replace(tzinfo=dt_timezone.utc).timestamp()),
+                'price_usd': float(row['price_usd']),
+            }
             if idr_rate:
                 item['price_idr'] = float((row['price_usd'] * idr_rate).quantize(Decimal('0.01')))
             series.append(item)
@@ -603,6 +668,8 @@ class ProductViewSet(viewsets.ModelViewSet):
             'product_id': product.id,
             'symbol': product.name,
             'days': days,
+            'range': range_str,
+            'interval': effective_interval,
             'source': source,
             'usd_idr_rate': float(idr_rate.quantize(Decimal('0.01'))) if idr_rate else None,
             'series': series,
@@ -833,6 +900,29 @@ INVESTMENTS_LIST_CACHE_TTL = 120  # detik; key fingerprint bikin cache "rilis" s
 # jam di tengah menit & edit row lama. Upgrade path: Redis + invalidasi event-driven.
 
 
+def _interest_transactions_cache_key(user, params):
+    tx = list(
+        Transaction.objects.filter(user=user, type='INTEREST')
+        .values('status').annotate(c=Count('id'), mi=Max('id')).order_by('status')
+    )
+    inv = list(
+        Investment.objects.filter(user=user)
+        .values('status').annotate(c=Count('id'), mu=Max('updated_at')).order_by('status')
+    )
+    prod = Product.objects.aggregate(c=Count('id'), mi=Max('id'), mu=Max('updated_at'))
+    raw = '|'.join((
+        str(user.pk),
+        (params.get('status') or '').strip(),
+        (params.get('wallet_type') or '').strip(),
+        (params.get('start_date') or '').strip(),
+        (params.get('end_date') or '').strip(),
+        str(params.get('product_id') or ''),
+        str(params.get('page') or ''),
+        str(tx), str(inv), str(prod),
+    ))
+    return f'interest_transactions:{user.pk}:{hashlib.md5(raw.encode()).hexdigest()}'
+
+
 def _investments_list_cache_key(user, params):
     inv = list(
         Investment.objects.filter(user=user)
@@ -963,6 +1053,12 @@ class InvestmentViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='transaction')
     def interest_transactions(self, request):
         user = request.user
+        cache_key = None
+        if not user.is_staff:
+            cache_key = _interest_transactions_cache_key(user, request.query_params)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return Response(cached)
         # Base queryset restricted by role
         if user.is_staff:
             queryset = Transaction.objects.filter(type='INTEREST')
@@ -1002,10 +1098,13 @@ class InvestmentViewSet(viewsets.ModelViewSet):
         page = self.paginate_queryset(queryset)
         if page is not None:
             serializer = self.get_serializer(page, many=True)
-            return self.get_paginated_response(serializer.data)
-
-        serializer = self.get_serializer(queryset, many=True)
-        return Response(serializer.data)
+            response = self.get_paginated_response(serializer.data)
+        else:
+            serializer = self.get_serializer(queryset, many=True)
+            response = Response(serializer.data)
+        if cache_key is not None:
+            cache.set(cache_key, response.data, TRANSACTIONS_LIST_CACHE_TTL)
+        return response
 
     @extend_schema(
         tags=[USER_TAG],

@@ -71,6 +71,12 @@ class WithdrawalSettings(models.Model):
     yuipay_payout_merchant_code = models.CharField(max_length=100, blank=True, default='', help_text='X-Merchant-Code (USN) dari dashboard Yuipay')
     yuipay_payout_secret_key = models.CharField(max_length=255, blank=True, default='', help_text='Secret key untuk HMAC-SHA256 signature payout')
 
+    erbaopay_payout_enabled = models.BooleanField(default=False)
+    erbaopay_payout_api_url = models.CharField(max_length=255, blank=True, default='https://api.runzeit.com', help_text='Base URL Erbaopay')
+    erbaopay_payout_api_key = models.CharField(max_length=255, blank=True, default='', help_text='X-Client-Key (ek_...)')
+    erbaopay_payout_merchant_code = models.CharField(max_length=100, blank=True, default='', help_text='X-Client-Merchant (MCH-....)')
+    erbaopay_payout_secret_key = models.CharField(max_length=512, blank=True, default='', help_text='Secret untuk HMAC-SHA512 signature payout')
+
     ffpay_payout_enabled = models.BooleanField(default=False, verbose_name='FF Pay payout')
     lpay_payout_enabled = models.BooleanField(default=False, verbose_name='LPAY payout')
     mgm_payout_enabled = models.BooleanField(default=False, verbose_name='MGM payout')
@@ -321,6 +327,21 @@ class YuipayWithdrawal(models.Model):
 
     def __str__(self):
         return f"Yuipay payout for Withdrawal #{self.withdrawal.pk}"
+
+
+class ErbaopayWithdrawal(models.Model):
+    withdrawal = models.OneToOneField(Withdrawal, on_delete=models.CASCADE, related_name='erbaopay_withdrawal')
+    request_params = models.JSONField(default=dict)
+    response_payload = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'withdrawal_erbaopay'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"Erbaopay payout for Withdrawal #{self.withdrawal.pk}"
 
 
 class FfpayWithdrawal(models.Model):

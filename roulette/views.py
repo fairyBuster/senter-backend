@@ -6,7 +6,7 @@ from django.db.models import Count, Max, Sum
 from drf_spectacular.utils import extend_schema, OpenApiResponse
 import hashlib
 
-from .models import RoulettePrize, RouletteTicketWallet
+from .models import RoulettePrize, RouletteTicketWallet, RouletteTicketLedger, RouletteSpin, RouletteRedemption
 from .serializers import (
     RouletteStatusResponseSerializer,
     RouletteSpinResponseSerializer,
@@ -28,11 +28,21 @@ ROULETTE_STATUS_CACHE_TTL = 120  # detik; key fingerprint bikin cache "rilis" se
 # (edit gambar hadiah tanpa simpan row). Upgrade path: Redis + invalidasi sinyal.
 
 
+def _roulette_settings_sig(settings_obj):
+    if not settings_obj:
+        return None
+    return (
+        settings_obj.pk, settings_obj.is_active, settings_obj.ticket_cost,
+        settings_obj.grant_tickets_from_level1_purchase, settings_obj.tickets_per_level1_purchase,
+        settings_obj.grant_tickets_from_self_deposit, settings_obj.tickets_per_completed_deposit,
+        settings_obj.min_deposit_amount_for_tickets, settings_obj.deposit_ticket_multiple_amount,
+        settings_obj.updated_at,
+    )
+
+
 def _roulette_status_cache_key(user):
     settings_obj = get_settings()
-    settings_sig = None
-    if settings_obj:
-        settings_sig = (settings_obj.pk, settings_obj.is_active, settings_obj.ticket_cost, settings_obj.updated_at)
+    settings_sig = _roulette_settings_sig(settings_obj)
     prizes_fp = RoulettePrize.objects.filter(is_active=True).aggregate(
         c=Count('id'), mi=Max('id'), mu=Max('updated_at'), w=Sum('weight'))
     wallet_sig = RouletteTicketWallet.objects.filter(user=user).values_list('balance', 'updated_at').first()
@@ -90,7 +100,25 @@ class RoulettePointsView(APIView):
         responses={200: OpenApiResponse(response=RoulettePointsResponseSerializer)},
     )
     def get(self, request):
-        return Response(get_points_summary(request.user))
+        cache_key = _roulette_points_cache_key(request.user)
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
+        payload = get_points_summary(request.user)
+        cache.set(cache_key, payload, ROULETTE_STATUS_CACHE_TTL)
+        return Response(payload)
+
+
+def _roulette_points_cache_key(user):
+    wallet_sig = RouletteTicketWallet.objects.filter(user=user).values_list('balance', 'updated_at').first()
+    ledger = RouletteTicketLedger.objects.filter(user=user).aggregate(c=Count('id'), mi=Max('id'), s=Sum('delta'))
+    spins = RouletteSpin.objects.filter(user=user).aggregate(c=Count('id'), mi=Max('id'))
+    redeems = RouletteRedemption.objects.filter(user=user).aggregate(c=Count('id'), mi=Max('id'))
+    raw = '|'.join((
+        str(user.pk), str(wallet_sig), str(ledger), str(spins), str(redeems),
+        str(_roulette_settings_sig(get_settings())),
+    ))
+    return f'roulette_points:{user.pk}:{hashlib.md5(raw.encode()).hexdigest()}'
 
 
 class RouletteSpinView(APIView):
@@ -136,10 +164,13 @@ class RouletteEarnMethodsView(APIView):
     )
     def get(self, request):
         settings_obj = get_settings()
+        cache_key = f'roulette_earn_methods:{hashlib.md5(str(_roulette_settings_sig(settings_obj)).encode()).hexdigest()}'
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
         is_active = bool(settings_obj and settings_obj.is_active)
-        return Response(
-            {
-                "is_active": is_active,
+        payload = {
+            "is_active": is_active,
                 "grant_tickets_from_level1_purchase": bool(
                     getattr(settings_obj, "grant_tickets_from_level1_purchase", True)
                 )
@@ -173,8 +204,9 @@ class RouletteEarnMethodsView(APIView):
                 "ticket_cost": int(getattr(settings_obj, "ticket_cost", 1) or 1)
                 if settings_obj
                 else 1,
-            }
-        )
+        }
+        cache.set(cache_key, payload, ROULETTE_STATUS_CACHE_TTL)
+        return Response(payload)
 
 
 class RouletteRedeemView(APIView):
@@ -194,6 +226,16 @@ class RouletteRedeemView(APIView):
     )
     def get(self, request):
         settings_obj = get_settings()
+        prizes_fp = RoulettePrize.objects.filter(is_active=True, points_cost__gt=0).aggregate(
+            c=Count('id'), mi=Max('id'), mu=Max('updated_at'), pc=Sum('points_cost'))
+        wallet_sig = RouletteTicketWallet.objects.filter(user=request.user).values_list('balance', 'updated_at').first()
+        raw = '|'.join((
+            str(request.user.pk), str(_roulette_settings_sig(settings_obj)), str(prizes_fp), str(wallet_sig),
+        ))
+        cache_key = f'roulette_redeem_catalog:{request.user.pk}:{hashlib.md5(raw.encode()).hexdigest()}'
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
         is_active = bool(settings_obj and settings_obj.is_active)
 
         wallet = RouletteTicketWallet.objects.filter(user=request.user).first()
@@ -204,13 +246,13 @@ class RouletteRedeemView(APIView):
         )
         ser_prizes = RouletteRedeemPrizeSerializer(prizes, many=True)
 
-        return Response(
-            {
-                "is_active": is_active,
-                "tickets": tickets,
-                "prizes": ser_prizes.data,
-            }
-        )
+        payload = {
+            "is_active": is_active,
+            "tickets": tickets,
+            "prizes": ser_prizes.data,
+        }
+        cache.set(cache_key, payload, ROULETTE_STATUS_CACHE_TTL)
+        return Response(payload)
 
     @extend_schema(
         tags=[USER_TAG],

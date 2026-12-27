@@ -1532,7 +1532,11 @@ class DownlineOverviewView(APIView):
                             m.is_active = False
                     else:
                         m.is_active = dep_ok or inv_ok
-                    rank_val = update_user_rank(m)
+                    # Jangan panggil update_user_rank per anggota di sini: untuk
+                    # ribuan downline itu N+1 (~8 query x jumlah anggota). Rank
+                    # ditampilkan dari nilai tersimpan; update terjadi saat
+                    # anggota tersebut membuka akun/rank-status sendiri.
+                    rank_val = m.rank
                     m.rank_title = rank_title_map.get(rank_val) if rank_val else default_rank_title
 
                     m.transaction_history = history_map.get(m.id, [])
@@ -2112,7 +2116,11 @@ class AdminDownlineOverviewView(APIView):
                             m.is_active = False
                     else:
                         m.is_active = dep_ok or inv_ok
-                    rank_val = update_user_rank(m)
+                    # Jangan panggil update_user_rank per anggota di sini: untuk
+                    # ribuan downline itu N+1 (~8 query x jumlah anggota). Rank
+                    # ditampilkan dari nilai tersimpan; update terjadi saat
+                    # anggota tersebut membuka akun/rank-status sendiri.
+                    rank_val = m.rank
                     m.rank_title = rank_title_map.get(rank_val) if rank_val else default_rank_title
 
                     m.transaction_history = history_map.get(m.id, [])
@@ -2643,29 +2651,26 @@ class BalanceStatisticsView(APIView):
             active_members_level_2 = 0
             active_members_level_3 = 0
 
-            current_level_users = [user]
+            current_level_ids = [user.pk]
             for lvl in range(1, 3 + 1):
-                level_users = []
-                for u in current_level_users:
-                    # Ambil referrals untuk level ini
-                    ds = list(u.referrals.all())
-                    level_users.extend(ds)
+                level_ids = list(
+                    User.objects.filter(referral_by_id__in=current_level_ids).values_list('id', flat=True)
+                )
                 # Hitung aktif: punya investasi status ACTIVE dan produk yang menghitung sebagai member aktif
-                active_count = 0
-                for d in level_users:
-                    if Investment.objects.filter(
-                        user=d,
-                        status='ACTIVE',
-                        product__qualify_as_active_investment=True,
-                    ).exists():
-                        active_count += 1
+                active_count = Investment.objects.filter(
+                    user_id__in=level_ids,
+                    status='ACTIVE',
+                    product__qualify_as_active_investment=True,
+                ).values('user_id').distinct().count()
                 if lvl == 1:
                     active_members_level_1 = active_count
                 elif lvl == 2:
                     active_members_level_2 = active_count
                 elif lvl == 3:
                     active_members_level_3 = active_count
-                current_level_users = level_users
+                current_level_ids = level_ids
+                if not level_ids:
+                    break
             active_members_total_1_3 = active_members_level_1 + active_members_level_2 + active_members_level_3
         except Exception:
             active_members_level_1 = 0
@@ -2912,6 +2917,11 @@ class TransferCashbackBalanceView(APIView):
         )
 
 
+TOP_LIST_CACHE_TTL = 120  # detik; key fingerprint bikin cache "rilis" sendiri saat data berubah
+# ponytail: TTL cuma jaring pengaman untuk perubahan profil user (nama/telepon)
+# yang tidak ikut fingerprint deposit. Upgrade path: Redis + invalidasi sinyal.
+
+
 @method_decorator(csrf_exempt, name='dispatch')
 class CashbackTransferredStatsView(APIView):
     permission_classes = (IsAuthenticated,)
@@ -2924,6 +2934,17 @@ class CashbackTransferredStatsView(APIView):
     )
     def get(self, request):
         user = request.user
+        fp = Transaction.objects.filter(
+            user=user,
+            status='COMPLETED',
+            type='TRANSFER',
+            wallet_type='BALANCE',
+            description__icontains='balance_cashback',
+        ).aggregate(c=Count('id'), mi=Max('id'), s=Sum('amount'))
+        cache_key = f'cashback_transferred_stats:{user.pk}:{hashlib.md5(str(fp).encode()).hexdigest()}'
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
         agg = (
             Transaction.objects.filter(
                 user=user,
@@ -2934,13 +2955,12 @@ class CashbackTransferredStatsView(APIView):
             )
             .aggregate(total=Sum('amount'), cnt=Count('id'))
         )
-        return Response(
-            {
-                'total_transferred': agg.get('total') or Decimal('0.00'),
-                'transfer_count': int(agg.get('cnt') or 0),
-            },
-            status=status.HTTP_200_OK,
-        )
+        payload = {
+            'total_transferred': agg.get('total') or Decimal('0.00'),
+            'transfer_count': int(agg.get('cnt') or 0),
+        }
+        cache.set(cache_key, payload, TOP_LIST_CACHE_TTL)
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 def user_logout(request):
@@ -3067,16 +3087,12 @@ class DownlineStatsView(APIView):
             return Response(cached, status=status.HTTP_200_OK)
 
         levels = []
-        current_level = [user]
+        current_level_ids = [user.pk]
 
         for level in range(1, 6):
-            next_level = []
-            member_ids = []
-
-            for u in current_level:
-                for d in u.referrals.all():
-                    next_level.append(d)
-                    member_ids.append(d.id)
+            member_ids = list(
+                User.objects.filter(referral_by_id__in=current_level_ids).values_list('id', flat=True)
+            )
 
             members_total = len(member_ids)
 
@@ -3146,7 +3162,7 @@ class DownlineStatsView(APIView):
             }
 
             levels.append(level_data)
-            current_level = next_level
+            current_level_ids = member_ids
 
         serializer = DownlineStatsResponseSerializer({'levels': levels})
         cache.set(cache_key, serializer.data, DOWNLINE_STATS_CACHE_TTL)
@@ -3811,6 +3827,13 @@ class TopActiveLevel1View(APIView):
         from deposits.models import Deposit
         from django.db.models import Count
 
+        fp = Deposit.objects.filter(status='COMPLETED').aggregate(
+            c=Count('id'), mi=Max('id'), mu=Max('updated_at'), s=Sum('amount'))
+        cache_key = f'top_active_level1:{hashlib.md5(str(fp).encode()).hexdigest()}'
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
+
         rows = (
             Deposit.objects
             .filter(
@@ -3840,7 +3863,9 @@ class TopActiveLevel1View(APIView):
             for u in users
         ]
         results.sort(key=lambda x: x['active_level1_count'], reverse=True)
-        return Response({'count': len(results), 'results': results}, status=status.HTTP_200_OK)
+        payload = {'count': len(results), 'results': results}
+        cache.set(cache_key, payload, TOP_LIST_CACHE_TTL)
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 ADDRESS_LIST_CACHE_TTL = 120  # detik; key fingerprint bikin cache "rilis" sendiri saat data berubah
@@ -4039,6 +4064,13 @@ class TopDepositorsView(APIView):
         from deposits.models import Deposit
         from django.db.models import Sum
 
+        fp = Deposit.objects.filter(status='COMPLETED').aggregate(
+            c=Count('id'), mi=Max('id'), mu=Max('updated_at'), s=Sum('amount'))
+        cache_key = f'top_depositors:{hashlib.md5(str(fp).encode()).hexdigest()}'
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
+
         rows = (
             Deposit.objects
             .filter(
@@ -4066,7 +4098,9 @@ class TopDepositorsView(APIView):
         # Re-sort because filtering by id might lose order
         results.sort(key=lambda x: float(x['total_deposit']), reverse=True)
         
-        return Response({'count': len(results), 'results': results}, status=status.HTTP_200_OK)
+        payload = {'count': len(results), 'results': results}
+        cache.set(cache_key, payload, TOP_LIST_CACHE_TTL)
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 @extend_schema_view(
