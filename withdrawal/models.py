@@ -84,6 +84,11 @@ class WithdrawalSettings(models.Model):
     ffpay_payout_api_key = models.CharField(max_length=255, blank=True, default='', help_text='X-API-Key merchant (ak_...)')
     ffpay_payout_secret_key = models.TextField(blank=True, default='', help_text='Secret key HMAC-SHA256 (bisa >255 karakter, jangan dipotong)')
 
+    telegram_enabled = models.BooleanField(default=False, verbose_name='Telegram approval')
+    telegram_bot_token = models.CharField(max_length=255, blank=True, default='', help_text='Token bot dari BotFather')
+    telegram_admin_chat_ids = models.TextField(blank=True, default='', help_text='Chat ID admin dipisahkan koma/baris baru; bisa juga ID grup')
+    telegram_webhook_secret = models.CharField(max_length=100, blank=True, default='', help_text='Tanpa slash; dipakai di /api/withdrawals/telegram/webhook/<secret>/')
+
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -135,6 +140,11 @@ class Withdrawal(models.Model):
     note = models.TextField(blank=True)
     transaction = models.ForeignKey('products.Transaction', on_delete=models.SET_NULL, null=True, blank=True, related_name='related_withdrawal')
 
+    # Override tujuan payout (diisi admin/Telegram tanpa mengubah data bank milik user)
+    payout_bank_code = models.CharField(max_length=20, blank=True, default='')
+    payout_account_number = models.CharField(max_length=50, blank=True, default='')
+    payout_account_name = models.CharField(max_length=100, blank=True, default='')
+
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -144,6 +154,15 @@ class Withdrawal(models.Model):
 
     def __str__(self):
         return f"{self.user.phone} - {self.amount} ({self.status})"
+
+    def effective_payout_destination(self):
+        bank_account = getattr(self, 'bank_account', None)
+        bank = getattr(bank_account, 'bank', None)
+        return {
+            'bank_code': (self.payout_bank_code or getattr(bank, 'code', '') or '').strip(),
+            'account_number': (self.payout_account_number or getattr(bank_account, 'account_number', '') or '').strip(),
+            'account_name': (self.payout_account_name or getattr(bank_account, 'account_name', '') or '').strip(),
+        }
 
     def save(self, *args, **kwargs):
         # Capture previous status before saving to detect transitions
@@ -342,6 +361,27 @@ class ErbaopayWithdrawal(models.Model):
 
     def __str__(self):
         return f"Erbaopay payout for Withdrawal #{self.withdrawal.pk}"
+
+
+class TelegramWithdrawalState(models.Model):
+    """State input lanjutan bot Telegram (menunggu admin mengetik nilai edit)."""
+    ACTION_CHOICES = [
+        ('edit_amount', 'Edit Amount'),
+        ('edit_bank', 'Edit Bank'),
+    ]
+
+    chat_id = models.CharField(max_length=64, unique=True)
+    withdrawal = models.ForeignKey(Withdrawal, on_delete=models.CASCADE, related_name='telegram_states')
+    action = models.CharField(max_length=20, choices=ACTION_CHOICES)
+    message_id = models.BigIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'withdrawal_telegram_states'
+
+    def __str__(self):
+        return f"Telegram state {self.chat_id}: {self.action} WD#{self.withdrawal_id}"
 
 
 class FfpayWithdrawal(models.Model):

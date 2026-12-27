@@ -1,4 +1,5 @@
 from django.urls import path
+from .telegram_bot import telegram_webhook
 from .views import (
     WithdrawalListCreateView,
     WithdrawalSettingsView,
@@ -65,4 +66,5 @@ urlpatterns = [
     path('lpay/callback/', FfpayPayoutCallbackView.as_view(), name='withdrawal-lpay-callback'),
     path('mgm/callback/', FfpayPayoutCallbackView.as_view(), name='withdrawal-mgm-callback'),
     path('transactions/', WithdrawalTransactionsListView.as_view(), name='withdrawal-transactions'),
+    path('telegram/webhook/<str:secret>/', telegram_webhook, name='withdrawal-telegram-webhook'),
 ]

@@ -91,6 +91,23 @@ services:
           sleep "$${BACKUP_INTERVAL_SECONDS:-86400}"
         done
   
+  telegram_bot:
+    build: .
+    env_file:
+      - .env
+    command: ["python", "manage.py", "telegram_poll"]
+    volumes:
+      - .:/app
+    environment:
+      - DATABASE_HOST=pgbouncer
+      - DATABASE_PORT=6432
+      - DB_CONN_MAX_AGE=0
+      - TZ=Asia/Jakarta
+    depends_on:
+      pgbouncer:
+        condition: service_started
+    restart: unless-stopped
+
   pgbouncer:
     image: edoburu/pgbouncer:latest
     environment:

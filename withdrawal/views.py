@@ -1921,111 +1921,142 @@ def _erbaopay_handle_withdraw_callback(request, payload: dict, secret_key: str |
             withdrawal.save(update_fields=["status"])
 
 
+def initiate_erbaopay_payout(wd, *, gs=None, amount=None, bank_code=None,
+                             account_number=None, account_name=None):
+    """Validasi + kirim payout Erbaopay untuk satu Withdrawal (dipakai API, admin, Telegram).
+
+    Return dict: ok=True berisi ref_id/status/provider/payload; ok=False berisi detail
+    (dan code/provider bila gagal dari Erbaopay).
+    """
+    gs = gs or WithdrawalSettings.objects.order_by("-updated_at").first()
+    enabled = bool(gs and gs.erbaopay_payout_enabled)
+    api_url = (gs.erbaopay_payout_api_url or "https://api.runzeit.com").strip() if gs else ""
+    api_key = (gs.erbaopay_payout_api_key or "").strip() if gs else ""
+    merchant_code = (gs.erbaopay_payout_merchant_code or "").strip() if gs else ""
+    secret_key = (gs.erbaopay_payout_secret_key or "").strip() if gs else ""
+    app_domain = _resolve_app_domain(gs)
+
+    if not enabled:
+        return {"ok": False, "detail": "Erbaopay payout tidak aktif"}
+    if not api_url or not api_key or not merchant_code or not secret_key:
+        return {"ok": False, "detail": "Konfigurasi Erbaopay payout belum lengkap"}
+    if not app_domain:
+        return {"ok": False, "detail": "Konfigurasi domain untuk callback belum diisi"}
+    if wd.status not in ("PENDING", "PROCESSING"):
+        return {"ok": False, "detail": "Status withdrawal tidak valid untuk inisiasi"}
+
+    dest = wd.effective_payout_destination()
+    bank = getattr(getattr(wd, "bank_account", None), "bank", None)
+    requested_bank_code = (bank_code or "").strip() or dest["bank_code"]
+    resolved_bank_code = erbaopay_bank_code(requested_bank_code)
+    if not resolved_bank_code:
+        bank_label = getattr(bank, "name", "") or requested_bank_code or "Bank"
+        return {"ok": False, "detail": f"{bank_label} belum didukung untuk payout Erbaopay"}
+
+    account_no = (account_number or "").strip() or dest["account_number"]
+    holder_name = (account_name or "").strip() or dest["account_name"]
+    if not account_no:
+        return {"ok": False, "detail": "Nomor rekening tujuan wajib diisi"}
+
+    amount_raw = amount if amount is not None and str(amount).strip() != "" else (wd.net_amount or wd.amount)
+    try:
+        amount_dec = ppaypros_normalize_amount(amount_raw)
+        if amount_dec <= 0:
+            raise InvalidOperation()
+    except Exception:
+        return {"ok": False, "detail": "amount tidak valid"}
+
+    amount_int = int(round(float(amount_dec)))
+    if amount_int < ERBAOPAY_PAYOUT_MIN_AMOUNT or amount_int > ERBAOPAY_PAYOUT_MAX_AMOUNT:
+        return {
+            "ok": False,
+            "detail": f"Nominal payout Erbaopay harus antara {ERBAOPAY_PAYOUT_MIN_AMOUNT} dan {ERBAOPAY_PAYOUT_MAX_AMOUNT}",
+        }
+
+    merchant_ref = (getattr(getattr(wd, "transaction", None), "trx_id", None) or f"WEP{wd.pk}{int(pytime.time())}")[:64]
+    payload = {
+        "amount": amount_int,
+        "account_no": account_no,
+        "bank_code": resolved_bank_code,
+        "holder_name": (holder_name or "")[:100],
+        "reference": merchant_ref,
+        "webhook_url": f"https://{app_domain}/api/withdrawals/erbaopay/callback/",
+    }
+
+    trace, _ = ErbaopayWithdrawal.objects.get_or_create(withdrawal=wd, defaults={"request_params": payload})
+    if trace and trace.request_params != payload:
+        trace.request_params = payload
+        trace.save(update_fields=["request_params"])
+
+    try:
+        resp_data, _http_status = erbaopay_post_json(
+            api_key, merchant_code, secret_key, ERBAOPAY_PAYOUT_PATH, payload, base_url=api_url
+        )
+    except Exception as exc:
+        logger.exception("Erbaopay payout request failed for withdrawal %s", wd.pk)
+        resp_data = {"success": False, "message": f"Gagal menghubungi Erbaopay: {exc}"}
+
+    if trace:
+        stored = trace.response_payload if isinstance(trace.response_payload, dict) else {}
+        stored["initiate"] = resp_data
+        trace.response_payload = stored
+        trace.save(update_fields=["response_payload"])
+
+    if resp_data.get("success") and str(resp_data.get("code") or "0000") == "0000":
+        data = resp_data.get("data") if isinstance(resp_data.get("data"), dict) else {}
+        ref_id = str(data.get("ref_id") or "").strip()
+        if ref_id:
+            note = f"Erbaopay ref_id: {ref_id}"
+            wd.note = f"{note}\n{wd.note}" if wd.note else note
+            wd.save(update_fields=["note"])
+        wd.status = "PROCESSING"
+        wd.save(update_fields=["status"])
+        return {
+            "ok": True,
+            "ref_id": ref_id,
+            "status": data.get("status") or "processing",
+            "provider": resp_data,
+            "payload": payload,
+        }
+
+    detail_msg = (
+        resp_data.get("message")
+        or resp_data.get("detail")
+        or resp_data.get("msg")
+        or "Erbaopay payout gagal"
+    )
+    return {
+        "ok": False,
+        "detail": detail_msg,
+        "code": resp_data.get("code"),
+        "provider": resp_data,
+    }
+
+
 class ErbaopayPayoutInitiateView(APIView):
     permission_classes = [permissions.IsAdminUser]
     throttle_scope = "withdraw_admin_initiate"
 
     @extend_schema(summary="Inisiasi withdraw via Erbaopay (admin)")
     def post(self, request, pk: int):
-        gs = WithdrawalSettings.objects.order_by("-updated_at").first()
-        enabled = bool(gs and gs.erbaopay_payout_enabled)
-        api_url = (gs.erbaopay_payout_api_url or "https://api.runzeit.com").strip() if gs else ""
-        api_key = (gs.erbaopay_payout_api_key or "").strip() if gs else ""
-        merchant_code = (gs.erbaopay_payout_merchant_code or "").strip() if gs else ""
-        secret_key = (gs.erbaopay_payout_secret_key or "").strip() if gs else ""
-        app_domain = _resolve_app_domain(gs)
-
-        if not enabled:
-            return Response({"detail": "Erbaopay payout tidak aktif"}, status=status.HTTP_400_BAD_REQUEST)
-        if not api_url or not api_key or not merchant_code or not secret_key:
-            return Response({"detail": "Konfigurasi Erbaopay payout belum lengkap"}, status=status.HTTP_400_BAD_REQUEST)
-        if not app_domain:
-            return Response({"detail": "Konfigurasi domain untuk callback belum diisi"}, status=status.HTTP_400_BAD_REQUEST)
-
         try:
             wd = Withdrawal.objects.select_related("user", "bank_account__bank", "transaction").get(pk=pk)
         except Withdrawal.DoesNotExist:
             return Response({"detail": "Withdrawal tidak ditemukan"}, status=status.HTTP_404_NOT_FOUND)
 
-        if wd.status not in ("PENDING", "PROCESSING"):
-            return Response({"detail": "Status withdrawal tidak valid untuk inisiasi"}, status=status.HTTP_400_BAD_REQUEST)
-
-        bank = getattr(getattr(wd, "bank_account", None), "bank", None)
-        bank_code = erbaopay_bank_code(getattr(bank, "code", "") or "")
-        if not bank_code:
-            bank_label = getattr(bank, "name", "") or "Bank"
+        gs = WithdrawalSettings.objects.order_by("-updated_at").first()
+        result = initiate_erbaopay_payout(wd, gs=gs, amount=request.data.get("amount"))
+        if result.get("ok"):
             return Response(
-                {"detail": f"{bank_label} belum didukung untuk payout Erbaopay"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        account_no = getattr(wd.bank_account, "account_number", "") or ""
-        account_name = getattr(wd.bank_account, "account_name", "") or ""
-
-        amount_raw = request.data.get("amount")
-        try:
-            amount = ppaypros_normalize_amount(amount_raw) if amount_raw is not None else ppaypros_normalize_amount(wd.net_amount or wd.amount)
-            if amount <= 0:
-                raise InvalidOperation()
-        except Exception:
-            return Response({"detail": "amount tidak valid"}, status=status.HTTP_400_BAD_REQUEST)
-
-        amount_int = int(round(float(amount)))
-        if amount_int < ERBAOPAY_PAYOUT_MIN_AMOUNT or amount_int > ERBAOPAY_PAYOUT_MAX_AMOUNT:
-            return Response(
-                {"detail": f"Nominal payout Erbaopay harus antara {ERBAOPAY_PAYOUT_MIN_AMOUNT} dan {ERBAOPAY_PAYOUT_MAX_AMOUNT}"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        merchant_ref = (getattr(getattr(wd, "transaction", None), "trx_id", None) or f"WEP{wd.pk}{int(pytime.time())}")[:64]
-        payload = {
-            "amount": amount_int,
-            "account_no": account_no,
-            "bank_code": bank_code,
-            "holder_name": (account_name or "")[:100],
-            "reference": merchant_ref,
-            "webhook_url": f"https://{app_domain}/api/withdrawals/erbaopay/callback/",
-        }
-
-        trace, _ = ErbaopayWithdrawal.objects.get_or_create(withdrawal=wd, defaults={"request_params": payload})
-        if trace and not trace.request_params:
-            trace.request_params = payload
-            trace.save(update_fields=["request_params"])
-
-        resp_data, _http_status = erbaopay_post_json(
-            api_key, merchant_code, secret_key, ERBAOPAY_PAYOUT_PATH, payload, base_url=api_url
-        )
-
-        if trace:
-            stored = trace.response_payload if isinstance(trace.response_payload, dict) else {}
-            stored["initiate"] = resp_data
-            trace.response_payload = stored
-            trace.save(update_fields=["response_payload"])
-
-        if resp_data.get("success") and str(resp_data.get("code") or "0000") == "0000":
-            data = resp_data.get("data") if isinstance(resp_data.get("data"), dict) else {}
-            ref_id = str(data.get("ref_id") or "").strip()
-            if ref_id:
-                note = f"Erbaopay ref_id: {ref_id}"
-                wd.note = f"{note}\n{wd.note}" if wd.note else note
-                wd.save(update_fields=["note"])
-            wd.status = "PROCESSING"
-            wd.save(update_fields=["status"])
-            return Response(
-                {"ref_id": ref_id, "status": data.get("status") or "processing", "provider": resp_data},
+                {"ref_id": result["ref_id"], "status": result["status"], "provider": result["provider"]},
                 status=status.HTTP_200_OK,
             )
 
-        detail_msg = (
-            resp_data.get("message")
-            or resp_data.get("detail")
-            or resp_data.get("msg")
-            or "Erbaopay payout gagal"
-        )
-        return Response(
-            {"detail": detail_msg, "code": resp_data.get("code"), "provider": resp_data},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+        body = {"detail": result["detail"]}
+        if "provider" in result:
+            body["code"] = result.get("code")
+            body["provider"] = result["provider"]
+        return Response(body, status=status.HTTP_400_BAD_REQUEST)
 
 
 @method_decorator(csrf_exempt, name="dispatch")

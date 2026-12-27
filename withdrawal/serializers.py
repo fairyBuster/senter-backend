@@ -1,4 +1,5 @@
 from decimal import Decimal
+import logging
 from rest_framework import serializers
 from django.db.models import Sum
 from django.utils import timezone
@@ -6,6 +7,8 @@ from .models import Withdrawal, WithdrawalSettings, WithdrawalService
 from banks.models import UserBank, Bank
 from products.models import Transaction
 import uuid
+
+logger = logging.getLogger(__name__)
 
 
 class WithdrawalSettingsSerializer(serializers.ModelSerializer):
@@ -287,5 +290,12 @@ class WithdrawalSerializer(serializers.ModelSerializer):
         # For now, deduct on request from selected wallet
         setattr(user, wallet_field, getattr(user, wallet_field) - amount)
         user.save(update_fields=[wallet_field])
+
+        if withdrawal.status == 'PENDING':
+            try:
+                from .telegram_bot import queue_new_withdrawal_notification
+                queue_new_withdrawal_notification(withdrawal.pk)
+            except Exception:
+                logger.exception('Gagal queue notifikasi Telegram withdrawal #%s', withdrawal.pk)
 
         return withdrawal
